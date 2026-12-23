@@ -1,0 +1,1181 @@
+"""Panel Tugas engine: task cabinet API + per-account worker threads.
+
+Mirrors the Android app Engine.java:
+- follow+like task lists merged, highest reward first, rows whose
+  action is neither follow nor like (Custom Comment) dropped
+- /start SLOTS_TAKEN and TASK_IN_PROGRESS = skip to next task
+- rolling caps (default 10/hour, 240/day), 6-minute delay + jitter
+- macet retry after 60s, STOP exceptions freeze the account + notify
+- balance/A/R refresh hourly, /cek forces it
+"""
+import hashlib
+import json
+import os
+import random
+import re
+import threading
+import time
+from urllib.parse import quote
+
+import requests
+
+import ig
+
+BASE = "https://pr.social"
+UA = ("Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/137.0.0.0 Mobile Safari/537.36")
+
+DEFAULT_SETTINGS = {
+    "paralel": 10,
+    "max_jam": 10,
+    "max_hari": 240,
+    "jeda_menit": 6,
+    "laporan_jam": 1,      # hourly summary; 0 = off
+    "was_running": False,
+    # Residential proxy for IG traffic only (VPS datacenter IP gets
+    # 429-throttled by Instagram; pr.social API stays direct).
+    # Password lives server-side in the store only: never in
+    # /api/status, logs, events, or the export file.
+    "proxy_on": False,
+    "proxy_host": "",
+    "proxy_port": 823,
+    "proxy_user": "",
+    "proxy_pass": "",
+}
+
+
+# ---------- proxy (pure helpers, unit-tested) ----------
+# Same DataImpulse sticky scheme as the Android app (Proxy.java):
+# per-account sessid = first 5 bytes of SHA-256(lowercase name) hex,
+# ";sessid.<id>;sessttl.60" after a __cr. country suffix, else
+# "__sessid.<id>;sessttl.60". Same account -> same exit IP ~60 min.
+def _clean_field(s):
+    return re.sub(r"\s+", "", str(s or ""))
+
+
+def _salt(v):
+    try:
+        return max(0, int(v or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def sessid_for(nama, salt=0):
+    # salt 0 = legacy hash, so existing accounts keep their sticky
+    # IP. GANTI IP bumps the per-account salt -> new sessid -> new
+    # exit IP for that account only.
+    kunci = (nama or "").lower()
+    if _salt(salt):
+        kunci = f"{kunci}#{_salt(salt)}"
+    d = hashlib.sha256(kunci.encode()).digest()
+    return d[:5].hex()
+
+
+def sticky_user(base_user, nama, salt=0):
+    u = _clean_field(base_user)
+    # Drop any sessid/sessttl the user pasted so we never stack two.
+    u = re.sub(r"__sess(id|ttl)\.[^;_]*", "", u)
+    u = re.sub(r";sess(id|ttl)\.[^;_]*", "", u)
+    sid = sessid_for(nama, salt) if nama else "tes"
+    if "__cr." in u:
+        return f"{u};sessid.{sid};sessttl.60"
+    return f"{u}__sessid.{sid};sessttl.60"
+
+
+def proxy_url(settings, nama=None, salt=0):
+    """Sticky proxy URL for one account, or None when off/incomplete.
+    nama=None -> sessid 'tes' (exit-IP test, never collides).
+    salt = per-account proxy generation (GANTI IP bumps it)."""
+    if not settings.get("proxy_on"):
+        return None
+    host = _clean_field(settings.get("proxy_host"))
+    user = _clean_field(settings.get("proxy_user"))
+    pw = str(settings.get("proxy_pass") or "").strip()
+    try:
+        port = int(settings.get("proxy_port") or 0)
+    except (TypeError, ValueError):
+        port = 0
+    if not host or not user or not pw or not (0 < port < 65536):
+        return None
+    return (f"http://{quote(sticky_user(user, nama, salt), safe=';._-')}"
+            f":{quote(pw, safe='')}@{host}:{port}")
+
+
+def proxy_public(settings):
+    """Proxy settings safe to show in dashboard/status: no password,
+    only whether one is saved."""
+    return {
+        "proxy_on": bool(settings.get("proxy_on")),
+        "proxy_host": settings.get("proxy_host") or "",
+        "proxy_port": settings.get("proxy_port") or 823,
+        "proxy_user": settings.get("proxy_user") or "",
+        "proxy_pass_set": bool(settings.get("proxy_pass")),
+    }
+
+
+# ---------- pure helpers (unit-tested) ----------
+def parse_cookie(teks):
+    """Cookie-editor JSON array, or Netscape tab-separated fallback."""
+    cookies = {}
+    if not teks:
+        return cookies
+    teks = teks.strip()
+    try:
+        data = json.loads(teks)
+        if isinstance(data, list):
+            for item in data:
+                if isinstance(item, dict) and item.get("name"):
+                    cookies[str(item["name"])] = str(item.get("value", ""))
+            if cookies:
+                return cookies
+    except Exception:
+        pass
+    for baris in teks.splitlines():
+        baris = baris.strip()
+        if not baris or baris.startswith("#"):
+            continue
+        kolom = baris.split("\t")
+        if len(kolom) >= 7:
+            cookies[kolom[5]] = kolom[6]
+    return cookies
+
+
+def parse_session_json(teks):
+    """Validate an instagrapi session JSON (Termux/Android import).
+
+    Same acceptance as Android IgPy.importSesi: root object with
+    sessionid in authorization_data or cookies. Returns extracted
+    fields + the FULL settings dict, so the exact device/session it
+    came from is reused. Raises ValueError with a clear message;
+    never echoes session content.
+    """
+    try:
+        root = json.loads((teks or "").strip())
+    except Exception:
+        raise ValueError("JSON tidak bisa dibaca, cek lagi isinya")
+    if not isinstance(root, dict):
+        raise ValueError("format session JSON tidak dikenal")
+    auth = root.get("authorization_data")
+    auth = auth if isinstance(auth, dict) else {}
+    cookies = root.get("cookies")
+    cookies = cookies if isinstance(cookies, dict) else {}
+    sessionid = (auth.get("sessionid") or cookies.get("sessionid")
+                 or root.get("sessionid") or "")
+    if not sessionid:
+        raise ValueError("sessionid tidak ketemu di JSON")
+    ds = auth.get("ds_user_id") or cookies.get("ds_user_id") or ""
+    username = (root.get("username") or auth.get("username")
+                or cookies.get("username") or "")
+    device = {}
+    if isinstance(root.get("uuids"), dict) and root["uuids"]:
+        device["uuids"] = root["uuids"]
+    if isinstance(root.get("device_settings"), dict) \
+            and root["device_settings"]:
+        device["device_settings"] = root["device_settings"]
+    return {
+        "sessionid": str(sessionid),
+        "ds_user_id": str(ds),
+        "csrftoken": str(cookies.get("csrftoken") or ""),
+        "auth_token": str(auth.get("auth_token") or ""),
+        "mid": str(cookies.get("mid") or root.get("mid") or ""),
+        "username": str(username).strip().lstrip("@"),
+        "settings": root,
+        "device": device,
+    }
+
+
+def username_from_filename(filename):
+    """Username IG dari nama file sesi: 'FatimaLaylaAria899.json'
+    -> 'FatimaLaylaAria899' (case persis, ekstensi .json dibuang)."""
+    nama = str(filename or "").strip().replace("\\", "/")
+    nama = nama.rsplit("/", 1)[-1].strip()
+    if nama.lower().endswith(".json"):
+        nama = nama[:-5]
+    return nama.strip().lstrip("@")
+
+
+def merge_tasks(follow_rows, like_rows):
+    """Merge follow+like rows, dedupe by id, highest reward first.
+    Rows with an action other than follow/like are dropped."""
+    out, seen = [], set()
+    for rows, act_default in ((follow_rows, "follow"), (like_rows, "like")):
+        for row in rows or []:
+            if not isinstance(row, dict):
+                continue
+            rid = row.get("id") or 0
+            if rid and rid in seen:
+                continue
+            if rid:
+                seen.add(rid)
+            act = row.get("action") or ""
+            if act and act not in ("follow", "like"):
+                continue
+            out.append({"row": row, "action": act or act_default})
+    out.sort(key=lambda t: -(t["row"].get("reward") or 0))
+    return out
+
+
+_LIKE_FIELDS = ("target", "url", "link", "media_url", "post_url", "href")
+_LIKE_URL = re.compile(r"instagram\.com/(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)")
+_LIKE_NUMERIC = re.compile(r"^\d{10,}$")
+_LIKE_CODE = re.compile(r"^[A-Za-z0-9_-]{5,30}$")
+
+
+def _like_candidates(row, depth=0):
+    out = []
+    if not isinstance(row, dict) or depth > 1:
+        return out
+    for f in _LIKE_FIELDS:
+        v = row.get(f)
+        if isinstance(v, str) and v.strip():
+            out.append(v.strip())
+        elif isinstance(v, (int, float)):
+            out.append(str(int(v)))
+    for v in row.values():
+        if isinstance(v, dict):
+            out += _like_candidates(v, depth + 1)
+    return out
+
+
+def parse_like_target(row):
+    """Post URL / numeric media id / shortcode, or None. A bare
+    username is not accepted unless it looks like a shortcode."""
+    cands = _like_candidates(row)
+    for c in cands:
+        if _LIKE_URL.search(c) or _LIKE_NUMERIC.match(c):
+            return c
+    for c in cands:
+        if "://" in c or "/" in c or not _LIKE_CODE.match(c):
+            continue
+        if any(ch.isdigit() for ch in c) or "-" in c or "_" in c \
+                or len(c) >= 8:
+            return c
+    return None
+
+
+def parse_balance(html):
+    m = re.search(r'id="cab-data">(.*?)</script>', html or "", re.S)
+    if not m:
+        return None
+    try:
+        data = json.loads(m.group(1))
+        page = data.get("page") or {}
+        if page.get("balance") is not None:
+            return float(page["balance"])
+        return float(data["frame"]["user"]["balance"])
+    except Exception:
+        return None
+
+
+def cap_wait(history, now, max_jam, max_hari):
+    """Rolling caps. Returns (state, wait_sec):
+    'ok' can work, 'hari' day cap full, 'jam' wait wait_sec."""
+    hari = [t for t in history if now - t < 86400]
+    if len(hari) >= max_hari:
+        return "hari", 0
+    jam = [t for t in hari if now - t < 3600]
+    if len(jam) < max_jam:
+        return "ok", 0
+    return "jam", max(1, int(min(jam) + 3600 - now))
+
+
+def account_state(a):
+    if a.get("sesi_mati"):
+        return "SESI MATI"
+    if not a.get("sessionid"):
+        return "BELUM LOGIN"
+    if not (a.get("cookie_kd") and a.get("cookie_token")):
+        return "BELUM COOKIE"
+    return "LENGKAP"
+
+
+def format_status(accounts, settings, running, now=None):
+    now = now or time.time()
+    total = sum(a.get("balance") or 0 for a in accounts
+                if (a.get("balance") or -1) >= 0)
+    lines = ["Panel Tugas " + ("AKTIF" if running else "BERHENTI"),
+             f"Total balance ${total:.4f} - follow + like - "
+             f"paralel {settings['paralel']} - batas "
+             f"{settings['max_jam']}/jam {settings['max_hari']}/hari "
+             f"jeda {settings['jeda_menit']} mnt"]
+    for a in accounts:
+        rt = a.get("_rt") or {}
+        tugas = len([t for t in a.get("history", []) if now - t < 86400])
+        jeda = ""
+        if rt.get("jeda_sampai", 0) > now:
+            jeda = f" - {int(rt['jeda_sampai'] - now)}s"
+        bal = a.get("balance")
+        bal_s = f"${bal:.4f}" if bal is not None and bal >= 0 else "$-"
+        lines.append(
+            f"{a['nama']} [{rt.get('status', account_state(a))}"
+            f"{'' if a.get('enabled', True) else ' - dimatikan'}] "
+            f"{tugas}/{settings['max_hari']} Q{len(a.get('queue', []))} "
+            f"A{a.get('approved', -1) if a.get('approved', -1) >= 0 else '-'} "
+            f"R{a.get('review', -1) if a.get('review', -1) >= 0 else '-'}"
+            f"{jeda} {bal_s} -> {rt.get('target', '-')}")
+        if rt.get("info") and rt.get("status") in (
+                "macet", "STOP", "SESI MATI", "ERROR", "dimatikan"):
+            lines.append(f"  ! {rt['info'][:160]}")
+    if not accounts:
+        lines.append("(belum ada akun, /tambah buat mulai)")
+    return "\n".join(lines)
+
+
+# ---------- store ----------
+class Store:
+    def __init__(self, path):
+        self.path = path
+        self.lock = threading.RLock()
+        self.data = {"settings": dict(DEFAULT_SETTINGS), "accounts": []}
+        if os.path.exists(path):
+            try:
+                with open(path) as f:
+                    loaded = json.load(f)
+                self.data["settings"].update(loaded.get("settings") or {})
+                self.data["accounts"] = loaded.get("accounts") or []
+            except Exception:
+                pass
+        for a in self.data["accounts"]:
+            a.setdefault("enabled", True)
+            a["proxy_salt"] = _salt(a.get("proxy_salt"))
+            a["_rt"] = {"status": "antri" if a["enabled"] else "dimatikan",
+                        "target": "-", "info": "",
+                        "jeda_sampai": 0, "macet_count": 0}
+
+    @property
+    def settings(self):
+        return self.data["settings"]
+
+    @property
+    def accounts(self):
+        return self.data["accounts"]
+
+    def find(self, nama):
+        for a in self.accounts:
+            if a["nama"].lower() == (nama or "").lower():
+                return a
+        return None
+
+    def save(self):
+        with self.lock:
+            clean = {"settings": self.settings,
+                     "accounts": [{k: v for k, v in a.items()
+                                   if not k.startswith("_")}
+                                  for a in self.accounts]}
+            os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+            tmp = self.path + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(clean, f)
+            os.replace(tmp, self.path)
+
+    def export_json(self):
+        with self.lock:
+            # Proxy password never leaves the server, even in backup.
+            settings = {k: v for k, v in self.settings.items()
+                        if k != "proxy_pass"}
+            return json.dumps({
+                "app": "Panel Tugas", "backupVersion": 1,
+                "exportedAt": int(time.time() * 1000),
+                "settings": settings,
+                "accounts": [{k: v for k, v in a.items()
+                              if not k.startswith("_")}
+                             for a in self.accounts],
+            }, indent=2)
+
+    def import_json(self, text):
+        root = json.loads(text.strip())
+        rows = root.get("accounts") if isinstance(root, dict) else root
+        if not isinstance(rows, list):
+            raise ValueError("format file tidak dikenal")
+        baru = ganti = 0
+        with self.lock:
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                a = normalize_account(row)
+                if not a["nama"]:
+                    continue
+                lama = self.find(a["nama"])
+                if lama:
+                    self.accounts.remove(lama)
+                    ganti += 1
+                else:
+                    baru += 1
+                a["_rt"] = {"status": "antri", "target": "-", "info": "",
+                            "jeda_sampai": 0, "macet_count": 0}
+                self.accounts.append(a)
+            if isinstance(root, dict) and isinstance(
+                    root.get("settings"), dict):
+                for k in DEFAULT_SETTINGS:
+                    if k in root["settings"]:
+                        # Export strips proxy_pass; an empty/missing
+                        # one on import keeps the saved password.
+                        if k == "proxy_pass" and not root["settings"][k]:
+                            continue
+                        self.settings[k] = root["settings"][k]
+            self.save()
+        return baru, ganti
+
+
+def normalize_account(row):
+    """Accept VPS format and Android-app export format."""
+    a = {
+        "nama": row.get("nama") or row.get("username") or "",
+        "sessionid": row.get("sessionid") or "",
+        "ds_user_id": str(row.get("ds_user_id") or row.get("dsUserId") or ""),
+        "csrftoken": row.get("csrftoken") or "",
+        "auth_token": row.get("auth_token") or row.get("authToken") or "",
+        "mid": row.get("mid") or "",
+        "settings": row.get("settings") or {},
+        "device": row.get("device") or {},
+        "cookie_door": row.get("cookie_door") or row.get("cookieDoor") or "",
+        "cookie_token": row.get("cookie_token") or row.get("cookieToken") or "",
+        "cookie_kd": row.get("cookie_kd") or row.get("cookieKd") or "",
+        "pr_username": row.get("pr_username") or row.get("prUsername") or "",
+        "account_id": row.get("account_id") or row.get("accountId") or 0,
+        "queue": row.get("queue") or [],
+        "claimed": row.get("claimed") or [],
+        "history": [t / 1000 if t > 10_000_000_000 else t
+                    for t in (row.get("history") or [])],
+        "balance": row.get("balance", -1),
+        "balance_time": row.get("balance_time") or 0,
+        "approved": row.get("approved", -1),
+        "review": row.get("review", -1),
+        "sesi_mati": bool(row.get("sesi_mati") or row.get("sesiMati")),
+        # Per-account on/off. Missing (old data/Android export) = on.
+        "enabled": row.get("enabled", True) is not False,
+        # Proxy IP generation (GANTI IP). Missing/old export = 0,
+        # which keeps the legacy sticky IP. Export/import keep it.
+        "proxy_salt": _salt(row.get("proxy_salt")
+                             or row.get("proxySalt")),
+    }
+    if not a["settings"] and row.get("pySettings"):
+        try:
+            a["settings"] = json.loads(row["pySettings"])
+        except Exception:
+            pass
+    if a["settings"] and not a["sessionid"]:
+        auth = a["settings"].get("authorization_data") or {}
+        a["sessionid"] = auth.get("sessionid") or ""
+        a["ds_user_id"] = str(auth.get("ds_user_id") or a["ds_user_id"])
+    if not a["device"]:
+        a["device"] = ig.new_device()
+    return a
+
+
+# ---------- engine ----------
+class Engine:
+    def __init__(self, store, notify):
+        self.store = store
+        self.notify = notify          # callable(text) -> admin telegram
+        self.running = False
+        self.stop_flag = threading.Event()
+        self.aktif = {}          # nama -> run generation of its worker
+        self.threads = {}        # nama -> worker Thread (alive guard)
+        self.exec_locks = {}     # nama -> Lock around IG execution
+        self.stop_akun = {}      # nama -> Event, per-account stop
+        self.restart_akun = set()  # nama pending GANTI IP restart
+        self.generation = 0      # bumped on global stop / fresh start
+        self.lock = threading.RLock()
+        self.sem = threading.Semaphore(store.settings["paralel"])
+        self.rnd = random.Random()
+
+    def proxy_url_for(self, a):
+        """Sticky residential proxy for this account's IG traffic,
+        read fresh at each execution so a setting change applies on
+        the next task/account start. pr.social stays direct."""
+        return proxy_url(self.store.settings, a["nama"],
+                         a.get("proxy_salt", 0))
+
+    # pr.social HTTP (always direct, never via proxy)
+    def _headers(self, a, html=False):
+        return {
+            "accept": "text/html" if html else "*/*",
+            "content-type": "application/json",
+            "origin": BASE,
+            "referer": BASE + ("/wallet" if html else "/tasks"),
+            "user-agent": UA,
+            "cookie": f"door={a.get('cookie_door') or 'new'}; "
+                      f"token={a.get('cookie_token', '')}; "
+                      f"kd={a.get('cookie_kd', '')}",
+        }
+
+    def _get(self, a, path):
+        r = requests.get(BASE + path, headers=self._headers(a), timeout=30)
+        try:
+            return r.json()
+        except Exception:
+            raise Exception(f"HTTP {r.status_code} bukan JSON: "
+                            f"{r.text[:120]!r}")
+
+    def _post(self, a, path, body=None):
+        r = requests.post(BASE + path, headers=self._headers(a),
+                          json=body or {}, timeout=30)
+        try:
+            return r.json()
+        except Exception:
+            raise Exception(f"HTTP {r.status_code} bukan JSON: "
+                            f"{r.text[:120]!r}")
+
+    def fetch_profile(self, a):
+        r = self._get(a, "/api/cabinet/profile")
+        accounts = r.get("accounts") or []
+        if not accounts:
+            raise Exception("profile kosong")
+        acc0 = accounts[0]
+        a["account_id"] = acc0.get("id") or 0
+        uname = acc0.get("username") or acc0.get("name") \
+            or r.get("username") or r.get("name") or ""
+        stats = r.get("stats") or {}
+        if "approved" in stats:
+            a["approved"] = stats["approved"]
+        if uname:
+            a["pr_username"] = uname
+        return uname
+
+    def count_review(self, a):
+        seen, review, kosong = set(), 0, 0
+        r = self._get(a, "/api/cabinet/my-tasks/list?src=manual")
+        for _ in range(30):
+            rows = r.get("rows") or []
+            baru = [x for x in rows if str(x.get("id")) not in seen]
+            if not baru:
+                break
+            n = 0
+            for x in baru:
+                seen.add(str(x.get("id")))
+                if x.get("status") == "pending_review":
+                    n += 1
+            review += n
+            kosong = kosong + 1 if n == 0 else 0
+            if not r.get("more") or kosong >= 2:
+                break
+            cursor = r.get("next") or (rows[-1].get("id") if rows else "")
+            nxt = None
+            for key in ("cursor", "after", "before", "last", "offset",
+                        "next"):
+                val = len(seen) if key == "offset" else cursor
+                coba = self._get(
+                    a, f"/api/cabinet/my-tasks/list?src=manual&{key}={val}")
+                if any(str(x.get("id")) not in seen
+                       for x in coba.get("rows") or []):
+                    nxt = coba
+                    break
+            if nxt is None:
+                break
+            r = nxt
+        return review
+
+    def ambil_balance(self, a, force=False):
+        now = time.time()
+        if a.get("balance", -1) >= 0 and not force \
+                and now - a.get("balance_time", 0) < 3600:
+            return a["balance"]
+        r = requests.get(BASE + "/dashboard",
+                         headers=self._headers(a, html=True), timeout=30)
+        bal = parse_balance(r.text)
+        if bal is None:
+            raise Exception("balance tidak ketemu")
+        a["balance"] = bal
+        a["balance_time"] = now
+        self.store.save()
+        return bal
+
+    def show_profile(self, a, force_balance=False):
+        for fn in (lambda: self.fetch_profile(a),
+                   lambda: a.__setitem__("review", self.count_review(a)),
+                   lambda: self.ambil_balance(a, force_balance)):
+            try:
+                fn()
+            except Exception:
+                pass
+        self.store.save()
+
+    def pasang_cookie(self, a, teks):
+        cookies = parse_cookie(teks)
+        kd, token = cookies.get("kd", ""), cookies.get("token", "")
+        if not kd or not token:
+            return "GAGAL kd/token tidak ketemu di cookie"
+        old = (a.get("cookie_door"), a.get("cookie_token"),
+               a.get("cookie_kd"))
+        a["cookie_door"] = cookies.get("door") or "new"
+        a["cookie_token"], a["cookie_kd"] = token, kd
+        try:
+            uname = self.fetch_profile(a)
+            self.show_profile(a, True)
+            self.store.save()
+            if uname and uname.lower() != a["nama"].lower():
+                return (f"OK tersimpan. PERINGATAN username pr.social "
+                        f"\"{uname}\" beda dengan IG \"{a['nama']}\"")
+            return "OK cookie terpasang" + (f" ({uname})" if uname else "")
+        except Exception as e:
+            a["cookie_door"], a["cookie_token"], a["cookie_kd"] = old
+            return f"GAGAL cookie ditolak: {e}"
+
+    # worker
+    def _stop_event(self, nama):
+        with self.lock:
+            return self.stop_akun.setdefault(nama, threading.Event())
+
+    def _berhenti(self, a, gen):
+        """True when this worker must stop: global stop (generation
+        moved on), per-account stop, or account switched off."""
+        return (gen != self.generation
+                or self._stop_event(a["nama"]).is_set()
+                or not a.get("enabled", True))
+
+    def _sleep(self, sec, a=None, gen=None):
+        """Interruptible sleep. False = stop requested meanwhile."""
+        akhir = time.time() + max(0, sec)
+        while True:
+            sisa = akhir - time.time()
+            if sisa <= 0:
+                return True
+            if a is not None and self._berhenti(a, gen):
+                return False
+            if a is None and self.stop_flag.wait(min(0.5, sisa)):
+                return False
+            if a is not None:
+                time.sleep(min(0.5, sisa))
+
+    def _ambil_rows(self, a, action):
+        r = self._get(a, "/api/cabinet/tasks/list?sort=reward&p=1"
+                         f"&net=instagram&action={action}")
+        return ((r.get("list") or {}).get("rows")) or []
+
+    def _ambil_tugas(self, a):
+        follow = like = None
+        gagal = None
+        try:
+            follow = self._ambil_rows(a, "follow")
+        except Exception as e:
+            gagal = e
+        try:
+            like = self._ambil_rows(a, "like")
+        except Exception as e:
+            gagal = gagal or e
+        merged = merge_tasks(follow, like)
+        if not merged and gagal:
+            raise gagal
+        return merged
+
+    def _exec_lock(self, nama):
+        with self.lock:
+            return self.exec_locks.setdefault(nama, threading.Lock())
+
+    def _kerjakan(self, a, tugas, target, gen=None):
+        """Returns (hasil, executed). executed=True once the IG
+        action itself succeeded, whatever api-check says after:
+        the follow already happened, so the caller MUST record
+        progress/queue and take the full jeda. (Live bug 23 Des:
+        follow OK but check not queued -> only 60s macet, next
+        follow, Q/progress stayed 0, 3 follows in a row.)"""
+        row, tid = tugas["row"], tugas["row"].get("id")
+        executed = False
+        try:
+            try:
+                soc_id = int(a.get("account_id") or 0)
+            except Exception:
+                soc_id = 0
+            if not soc_id:
+                # start without social_account_id claims the task
+                # but api-check never queues it (Tugas saya kosong)
+                self.fetch_profile(a)
+                soc_id = int(a.get("account_id") or 0)
+                self.store.save()
+            r = self._post(a, f"/api/tasks/{tid}/start",
+                           {"social_account_id": soc_id})
+            self.notify(f"[{a['nama']}] start tugas {tid} "
+                        f"{tugas['action']} {target}: ok={r.get('ok')} "
+                        f"code={r.get('code')} soc_id={soc_id}")
+            if not r.get("ok"):
+                kode = r.get("code") or ""
+                if kode == "COOLDOWN":
+                    # pr.social cooldown between task starts (live
+                    # 23 Des after claiming several tasks fast).
+                    # Wait it out with countdown, do not macet-loop
+                    # hammering /start every 60s.
+                    tunggu = (r.get("wait") or r.get("wait_sec")
+                              or r.get("cooldown") or r.get("cooldown_sec")
+                              or r.get("retry_after")
+                              or (r.get("wait_min") or 0) * 60
+                              or self.store.settings["jeda_menit"] * 60)
+                    a["_rt"]["cooldown_wait"] = max(30, int(tunggu))
+                    a["_rt"]["info"] = "cooldown pr.social, tunggu dulu"
+                    return "cooldown", False
+                if kode == "TASK_IN_PROGRESS" \
+                        and tid in a.setdefault("claimed", []):
+                    pass    # our own earlier claim: execute it now
+                elif kode in ("SLOTS_TAKEN", "TASK_IN_PROGRESS"):
+                    return "penuh", False
+                else:
+                    a["_rt"]["info"] = "start: " + (
+                        kode or json.dumps(r)[:200])
+                    return "macet", False
+            if tid not in a.setdefault("claimed", []):
+                a["claimed"].append(tid)
+                self.store.save()
+            with self._exec_lock(a["nama"]):
+                fr = ig.do_action(tugas["action"], target, a,
+                                  proxy=self.proxy_url_for(a))
+            if fr.get("settings"):
+                a["settings"] = fr["settings"]
+                a["sessionid"] = fr.get("sessionid") or a["sessionid"]
+                self.store.save()
+            if fr.get("status") == "stop":
+                a["_rt"]["info"] = fr.get("info", "")
+                return "stop", False
+            if fr.get("status") != "ok":
+                a["_rt"]["info"] = fr.get("info", "")
+                return "macet", False
+            executed = True
+            if not self._sleep((r.get("submit_after_sec") or 5) + 2, a, gen):
+                return "queued", True
+            for _ in range(r.get("attempts_max") or 5):
+                c = self._post(a, f"/api/tasks/{tid}/api-check")
+                self.notify(
+                    f"[{a['nama']}] api-check {tid}: "
+                    f"code={c.get('code')} found={c.get('found')} "
+                    f"status={c.get('status')} wait={c.get('wait')} "
+                    f"wait_min={c.get('wait_min')}")
+                if c.get("found") or c.get("status") in (
+                        "approved", "done", "ok"):
+                    return "ok", True
+                if c.get("code") == "queued" or c.get("wait_min") \
+                        or c.get("status") == "pending_review":
+                    return "queued", True
+                if not self._sleep((c.get("wait") or 3) + 2, a, gen):
+                    return "queued", True
+            # Check never confirmed, but the follow is real and
+            # pr.social verifies later: count it as queued.
+            return "queued", True
+        except Exception as e:
+            a["_rt"]["info"] = f"{type(e).__name__}: {e}"
+            return "macet", executed
+
+    def _jalan(self, a, gen):
+        rt = a["_rt"]
+        while not self.sem.acquire(timeout=0.5):
+            if self._berhenti(a, gen):
+                rt.update(status=self._status_berhenti(a, gen),
+                          jeda_sampai=0)
+                return
+        try:
+            self._jalan_isi(a, gen)
+        finally:
+            self.sem.release()
+
+    def _status_berhenti(self, a, gen):
+        if a["nama"] in self.restart_akun:
+            return "antri"       # GANTI IP restart, bukan dimatikan
+        if not a.get("enabled", True) or \
+                self._stop_event(a["nama"]).is_set():
+            return "dimatikan"
+        return "antri"
+
+    def _jalan_isi(self, a, gen):
+        rt = a["_rt"]
+        if True:
+            jeda = 5 + self.rnd.randint(0, 15)
+            rt.update(status="jeda", jeda_sampai=time.time() + jeda)
+            if not self._sleep(jeda, a, gen):
+                rt.update(status=self._status_berhenti(a, gen),
+                          jeda_sampai=0)
+                return
+            rt.update(status="login", jeda_sampai=0)
+            sesi = ig.check_account(a, proxy=self.proxy_url_for(a))
+            if sesi.get("settings"):
+                a["settings"] = sesi["settings"]
+            if sesi.get("status") == "macet":
+                rt.update(status="macet", info=sesi.get("info", ""))
+                self.notify(f"[{a['nama']}] cek sesi macet: "
+                            f"{sesi.get('info', '')[:160]}")
+                return
+            if sesi.get("status") != "aktif":
+                a["sesi_mati"] = True
+                rt.update(status="SESI MATI",
+                          info="session IG mati, login ulang /tambah")
+                self.store.save()
+                self.notify(f"[{a['nama']}] SESI MATI, login ulang "
+                            f"pakai /tambah")
+                return
+            a["sesi_mati"] = False
+            self.store.save()
+            self.show_profile(a)
+            s = self.store.settings
+            pending = None   # claimed task to finish before any new claim
+            while not self._berhenti(a, gen):
+                state, wait = cap_wait(a["history"], time.time(),
+                                       s["max_jam"], s["max_hari"])
+                if state == "hari":
+                    break
+                if state == "jam":
+                    rt.update(status="cap jam",
+                              jeda_sampai=time.time() + wait)
+                    if not self._sleep(min(30, wait), a, gen):
+                        break
+                    continue
+                # Hard minimum gap since the last executed task,
+                # from persisted history: even a duplicate worker
+                # or a restart cannot follow twice inside one jeda.
+                if a["history"]:
+                    sisa = (max(a["history"])
+                            + max(30, s["jeda_menit"] * 60 - 30)
+                            - time.time())
+                    if sisa > 0:
+                        rt.update(status="jeda",
+                                  jeda_sampai=time.time() + sisa)
+                        if not self._sleep(min(30, sisa), a, gen):
+                            break
+                        continue
+                try:
+                    # Claim ONE, execute ONE: a claimed-but-unfinished
+                    # task is retried first; never claim the next
+                    # task while one is still pending (live bug:
+                    # 3 targets claimed, only the 3rd followed).
+                    tasks = [pending] if pending else self._ambil_tugas(a)
+                    if not tasks:
+                        raise Exception("list kosong")
+                except Exception as e:
+                    rt.update(status="jeda", info=str(e)[:160],
+                              jeda_sampai=time.time() + 60)
+                    if not self._sleep(60, a, gen):
+                        break
+                    continue
+                progres = False
+                for tugas in tasks:
+                    if self._berhenti(a, gen):
+                        break
+                    state, _ = cap_wait(a["history"], time.time(),
+                                        s["max_jam"], s["max_hari"])
+                    if state != "ok":
+                        break
+                    row = tugas["row"]
+                    if tugas["action"] == "like":
+                        target = parse_like_target(row)
+                        if target is None:
+                            rt["info"] = (f"like label={row.get('label')} "
+                                          f"target={row.get('target')}")
+                            continue
+                    else:
+                        target = row.get("target") or ""
+                        if not target:
+                            continue
+                    rt.update(status=tugas["action"], target=target,
+                              jeda_sampai=0)
+                    hasil, executed = self._kerjakan(a, tugas, target, gen)
+                    if hasil == "penuh":
+                        rt["status"] = "penuh"
+                        pending = None
+                        continue
+                    if hasil == "cooldown":
+                        pending = tugas
+                        tunggu = rt.get("cooldown_wait") or \
+                            s["jeda_menit"] * 60
+                        rt.update(status="cooldown",
+                                  jeda_sampai=time.time() + tunggu)
+                        progres = True   # no extra nunggu sleep
+                        self._sleep(tunggu, a, gen)
+                        break
+                    if hasil == "stop":
+                        rt.update(status="STOP", target="-", jeda_sampai=0)
+                        self.store.save()
+                        self.notify(f"[{a['nama']}] STOP/suspend: "
+                                    f"{rt['info'][:200]}")
+                        return
+                    if hasil == "macet" and not executed:
+                        # If /start already claimed this task, retry
+                        # THIS task next, not a fresh claim.
+                        pending = tugas if row.get("id") in \
+                            a.get("claimed", []) else None
+                        rt.update(status="macet",
+                                  jeda_sampai=time.time() + 60)
+                        rt["macet_count"] += 1
+                        if rt["macet_count"] in (3, 10, 30):
+                            self.notify(
+                                f"[{a['nama']}] macet {rt['macet_count']}x: "
+                                f"{rt['info'][:160]}")
+                        self._sleep(60, a, gen)
+                        break
+                    # IG action succeeded (hasil ok/queued, or macet
+                    # in api-check after execution): record NOW so
+                    # progress x/240 and Q move immediately, then
+                    # full jeda below before any next task.
+                    rt["macet_count"] = 0
+                    pending = None
+                    if row.get("id") in a.get("claimed", []):
+                        a["claimed"].remove(row.get("id"))
+                    if row.get("id") not in a["queue"]:
+                        a["queue"].append(row.get("id"))
+                    a["history"] = [t for t in a["history"]
+                                    if time.time() - t < 86400]
+                    a["history"].append(time.time())
+                    progres = True
+                    rt["status"] = "queued" if hasil == "macet" else hasil
+                    self.store.save()
+                    self.show_profile(a)
+                    if not self._berhenti(a, gen):
+                        d = max(30, s["jeda_menit"] * 60
+                                + self.rnd.randint(-30, 30))
+                        rt.update(status="jeda",
+                                  jeda_sampai=time.time() + d)
+                        self._sleep(d, a, gen)
+                    break
+                if not progres and not self._berhenti(a, gen):
+                    rt.update(status="nunggu",
+                              jeda_sampai=time.time() + 60)
+                    self._sleep(60, a, gen)
+            self.store.save()
+            if self._berhenti(a, gen):
+                rt.update(status=self._status_berhenti(a, gen),
+                          target="-", jeda_sampai=0)
+            else:
+                rt.update(status="SELESAI", target="-", jeda_sampai=0)
+                self.show_profile(a)
+
+    # control
+    def _submit(self, a):
+        """Start one worker. Caller holds lock, running=True.
+        Never two live workers for one account: a lingering worker
+        from a previous run (global stop/start race) blocks submit
+        until it actually exits."""
+        lama = self.threads.get(a["nama"])
+        if lama is not None and lama.is_alive():
+            self._stop_event(a["nama"]).clear()
+            return False
+        self._stop_event(a["nama"]).clear()
+        gen = self.generation
+        self.aktif[a["nama"]] = gen
+        a["_rt"].update(status="antri", jeda_sampai=0)
+        t = threading.Thread(target=self._worker, args=(a, gen),
+                             daemon=True)
+        self.threads[a["nama"]] = t
+        t.start()
+        return True
+
+    def start(self):
+        """Global JALANKAN: only enabled LENGKAP accounts.
+        Disabled (dimatikan manual) accounts stay off."""
+        with self.lock:
+            if not self.running:
+                self.generation += 1     # invalidate lingering workers
+                self.sem = threading.Semaphore(
+                    max(1, self.store.settings["paralel"]))
+            siap = [a for a in self.store.accounts
+                    if account_state(a) == "LENGKAP"
+                    and a.get("enabled", True)
+                    and self.aktif.get(a["nama"]) != self.generation]
+            mati = [a for a in self.store.accounts
+                    if account_state(a) == "LENGKAP"
+                    and not a.get("enabled", True)]
+            if not self.running and not siap:
+                if mati:
+                    return ("Semua akun LENGKAP lagi dimatikan manual. "
+                            "Tekan JALANKAN AKUN di kartunya buat "
+                            "menyalakan lagi.")
+                return "Tidak ada akun LENGKAP. /tambah lalu pasang cookie."
+            self.stop_flag.clear()
+            self.running = True
+            self.store.settings["was_running"] = True
+            self.store.save()
+            for a in siap:
+                self._submit(a)
+            msg = (f"{len(siap)} akun mulai jalan (paralel "
+                   f"{self.store.settings['paralel']})")
+            if mati:
+                msg += (f". {len(mati)} akun dimatikan manual tetap "
+                        "berhenti.")
+            return msg
+
+    def start_account(self, nama):
+        """Per-account JALANKAN AKUN: switch on + run just this one.
+        Also the retry path for STOP/action-block accounts: clears
+        the STOP state so it tries again. Other accounts untouched;
+        if global is stopped, engine starts with only this account."""
+        with self.lock:
+            a = self.store.find(nama)
+            if a is None:
+                return "Akun tidak ada."
+            state = account_state(a)
+            if state != "LENGKAP":
+                return (f"{a['nama']} belum bisa jalan: {state}. "
+                        "Login/import sesi + pasang cookie dulu.")
+            a["enabled"] = True
+            rt = a["_rt"]
+            if rt.get("status") in ("STOP", "ERROR", "macet",
+                                    "dimatikan", "SESI MATI"):
+                rt.update(status="antri", info="", macet_count=0,
+                          jeda_sampai=0)
+            self.store.save()
+            if self.aktif.get(a["nama"]) == self.generation \
+                    and self.running:
+                # Worker still alive (maybe just switched off):
+                # clearing its stop flag lets it carry on.
+                self._stop_event(a["nama"]).clear()
+                if rt.get("status") == "dimatikan":
+                    rt["status"] = "antri"
+                return f"{a['nama']} sudah jalan."
+            if not self.running:
+                self.generation += 1
+                self.sem = threading.Semaphore(
+                    max(1, self.store.settings["paralel"]))
+                self.stop_flag.clear()
+                self.running = True
+                self.store.settings["was_running"] = True
+                self.store.save()
+                self._submit(a)
+                return (f"{a['nama']} mulai jalan. Akun lain tidak "
+                        "ikut jalan (tekan JALANKAN buat semua yang "
+                        "menyala).")
+            self._submit(a)
+            return f"{a['nama']} mulai jalan, akun lain tetap seperti semula."
+
+    def stop_account(self, nama):
+        """Per-account STOP AKUN: switch off + stop only this one,
+        gracefully after its current task. Others keep running.
+        Stays off across global JALANKAN until switched back on."""
+        with self.lock:
+            a = self.store.find(nama)
+            if a is None:
+                return "Akun tidak ada."
+            a["enabled"] = False
+            self.restart_akun.discard(a["nama"])
+            self._stop_event(a["nama"]).set()
+            a["_rt"].update(status="dimatikan", target="-",
+                            jeda_sampai=0)
+            self.store.save()
+            jalan = a["nama"] in self.aktif
+            if not self.aktif:
+                self.running = False
+            return (f"{a['nama']} dimatikan"
+                    + (" setelah tugas berjalannya selesai."
+                       if jalan else ".")
+                    + " Akun lain tetap jalan.")
+
+    def ganti_ip(self, nama):
+        """Per-account GANTI IP: bump this account's proxy salt so
+        its sticky sessid (and exit IP) changes; other accounts
+        keep theirs. Clears macet/info. If the account is enabled
+        and the engine is running, its worker is restarted so the
+        new IP applies immediately (a live worker stops gracefully
+        and _worker resubmits it)."""
+        with self.lock:
+            a = self.store.find(nama)
+            if a is None:
+                return "Akun tidak ada."
+            if not proxy_url(self.store.settings, a["nama"],
+                             a.get("proxy_salt", 0)):
+                return ("Proxy lagi mati / belum lengkap, IP tidak "
+                        "diganti. Nyalakan Proxy Instagram di Setting "
+                        "dulu, lalu tekan GANTI IP lagi.")
+            a["proxy_salt"] = _salt(a.get("proxy_salt")) + 1
+            rt = a["_rt"]
+            rt.update(info="", macet_count=0)
+            if rt.get("status") in ("macet", "ERROR"):
+                rt.update(status="antri", jeda_sampai=0)
+            self.store.save()
+            self.notify(f"[{a['nama']}] ganti IP proxy "
+                        f"(generasi {a['proxy_salt']}), akun lain "
+                        "tidak berubah.")
+            if not (self.running and a.get("enabled", True)
+                    and account_state(a) == "LENGKAP"):
+                return (f"IP proxy {a['nama']} diganti. Berlaku "
+                        "mulai akun ini dijalankan; akun lain "
+                        "tidak berubah.")
+            t = self.threads.get(a["nama"])
+            if t is not None and t.is_alive():
+                # Stop just this worker; _worker finally resubmits
+                # it because it is in restart_akun.
+                self.restart_akun.add(a["nama"])
+                self._stop_event(a["nama"]).set()
+                rt.update(status="antri", target="-", jeda_sampai=0)
+                return (f"IP proxy {a['nama']} diganti, akunnya "
+                        "di-restart biar IP baru langsung kepakai. "
+                        "Akun lain tetap jalan.")
+            self._submit(a)
+            return (f"IP proxy {a['nama']} diganti dan akunnya "
+                    "jalan lagi pakai IP baru. Akun lain tetap "
+                    "jalan.")
+
+    def _worker(self, a, gen):
+        try:
+            self._jalan(a, gen)
+        except Exception as e:
+            a["_rt"].update(status="ERROR",
+                            info=f"{type(e).__name__}: {e}")
+            self.notify(f"[{a['nama']}] ERROR {a['_rt']['info'][:160]}")
+        finally:
+            with self.lock:
+                if self.aktif.get(a["nama"]) == gen:
+                    del self.aktif[a["nama"]]
+                if self.threads.get(a["nama"]) is threading.current_thread():
+                    del self.threads[a["nama"]]
+                # Lingering worker from an older generation finally
+                # exited while a newer run wants this account, or
+                # GANTI IP asked for a restart: submit it now
+                # instead of leaving it dead.
+                restart = a["nama"] in self.restart_akun
+                self.restart_akun.discard(a["nama"])
+                if self.running and (gen != self.generation
+                                     or restart) \
+                        and a.get("enabled", True) \
+                        and account_state(a) == "LENGKAP" \
+                        and a["nama"] not in self.aktif:
+                    self._submit(a)
+                if not self.aktif:
+                    self.running = False
+
+    def stop(self):
+        """Global STOP: all accounts stop. Per-account on/off
+        choices are kept, so JALANKAN later resumes enabled only."""
+        with self.lock:
+            self.generation += 1
+            self.restart_akun.clear()
+            self.stop_flag.set()
+            self.running = False
+            self.store.settings["was_running"] = False
+            self.store.save()
+        return ("STOP semua akun. Berhenti setelah tugas berjalan "
+                "selesai. Pilihan nyala/mati per akun tetap tersimpan.")
+
+    def cek(self):
+        def run():
+            for a in list(self.store.accounts):
+                if account_state(a) != "LENGKAP":
+                    continue
+                try:
+                    sisa = []
+                    for tid in list(a["queue"]):
+                        c = self._post(a, f"/api/tasks/{tid}/api-check")
+                        if c.get("code") == "queued" and not c.get("found"):
+                            sisa.append(tid)
+                    a["queue"] = sisa
+                    self.show_profile(a, True)
+                except Exception:
+                    pass
+            self.notify("CEK selesai.\n" + self.status_text())
+        threading.Thread(target=run, daemon=True).start()
+        return "CEK jalan, hasil dikirim sebentar lagi."
+
+    def status_text(self):
+        return format_status(self.store.accounts, self.store.settings,
+                             self.running)
+
+    def laporan_text(self):
+        now = time.time()
+        jalan = [a for a in self.store.accounts
+                 if a["_rt"].get("status") in
+                 ("jeda", "follow", "like", "kerja", "cap jam", "nunggu",
+                  "penuh", "queued", "ok", "login")]
+        masalah = [a for a in self.store.accounts
+                   if a["_rt"].get("status") in
+                   ("STOP", "SESI MATI", "ERROR", "macet")]
+        tugas = sum(len([t for t in a["history"] if now - t < 86400])
+                    for a in self.store.accounts)
+        return ("LAPORAN Panel Tugas\n"
+                f"Akun jalan: {len(jalan)}/{len(self.store.accounts)} - "
+                f"tugas 24 jam: {tugas}\n"
+                + self.status_text()
+                + ("\nBermasalah: " + ", ".join(
+                    f"{a['nama']} ({a['_rt']['status']})" for a in masalah)
+                   if masalah else "\nBermasalah: tidak ada"))
