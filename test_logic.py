@@ -284,9 +284,9 @@ with tempfile.TemporaryDirectory() as td:
                                           "wait_sec": 420}
     hasil, executed = e._kerjakan(
         acc, {"row": {"id": 10, "target": "@y"}, "action": "follow"}, "@y")
-    cek("start COOLDOWN ditunggu 420s",
+    cek("start COOLDOWN ditunggu 420+5 buffer",
         (hasil, executed) == ("cooldown", False)
-        and acc["_rt"]["cooldown_wait"] == 420)
+        and acc["_rt"]["cooldown_wait"] == 425)
     # claim satu: tugas ke-claim gagal eksekusi -> retry tugas sama,
     # tidak claim tugas baru
     acc["enabled"] = True
@@ -323,6 +323,95 @@ with tempfile.TemporaryDirectory() as td:
     cek("claim satu: retry tugas sama, @dua tidak pernah di-claim",
         follows == ["@satu", "@satu"] and acc["queue"] == [77]
         and all("/77/" in p for p in starts))
+    # COOLDOWN -> tunggu -> retry tugas SAMA -> queued, Q+1
+    # (bug live 24 Des: Q0 nunggu -> cooldown -> tidak tersubmit)
+    acc["enabled"] = True
+    acc["history"] = []
+    acc["queue"] = []
+    acc["claimed"] = []
+    acc["_rt"]["cooldown_count"] = 0
+    tidur.clear()
+    starts2, follows2 = [], []
+
+    def post3(a, path, body=None):
+        if path.endswith("/start"):
+            starts2.append(path)
+            if len(starts2) <= 2:
+                return {"ok": False, "code": "COOLDOWN",
+                        "wait_sec": 20}
+            return {"ok": True, "submit_after_sec": 0,
+                    "attempts_max": 1}
+        return {"code": "queued", "wait_min": 60}
+    e._post = post3
+
+    def action3(act, target, a, proxy=None):
+        follows2.append(target)
+        a["enabled"] = False
+        return {"status": "ok", "info": "follow OK"}
+    eng.ig.do_action = action3
+    e._ambil_tugas = lambda a: [
+        {"row": {"id": 88, "target": "@cool", "reward": 1},
+         "action": "follow"}]
+    e._jalan_isi(acc, e.generation)
+    cek("cooldown 2x -> retry tugas sama -> queued Q+1",
+        starts2 == ["/api/tasks/88/start"] * 3
+        and follows2 == ["@cool"] and acc["queue"] == [88]
+        and len(acc["history"]) == 1)
+    cek("cooldown escalating 35 lalu 70 (tidak reset timer)",
+        35 in tidur and 70 in tidur)
+    # parse bentuk wait lain
+    cek("parse cooldown wait_min/ms/default",
+        eng.parse_cooldown_wait({"wait_min": 2}) == 125
+        and eng.parse_cooldown_wait({"wait": 45000}) == 50
+        and eng.parse_cooldown_wait({}) == 365
+        and eng.parse_cooldown_wait({"wait_sec": 1}) == 35)
+    # throttle claim: penuh beruntun berhenti di 8, jeda 5s antar claim
+    acc["enabled"] = True
+    acc["history"] = []
+    acc["queue"] = []
+    acc["claimed"] = []
+    tidur.clear()
+    starts3 = []
+
+    def post4(a, path, body=None):
+        starts3.append(path)
+        return {"ok": False, "code": "SLOTS_TAKEN"}
+    e._post = post4
+    e._ambil_tugas = lambda a: [
+        {"row": {"id": 100 + i, "target": f"@p{i}", "reward": 1},
+         "action": "follow"} for i in range(20)]
+    # berhenti sesudah siklus penuh pertama (sleep 60 terakhir)
+    tidur_asli = e._sleep
+
+    def sleep4(sec, a=None, gen=None):
+        r = tidur_asli(sec, a, gen)
+        if sec == 60:
+            a["enabled"] = False
+        return r
+    e._sleep = sleep4
+    e._jalan_isi(acc, e.generation)
+    e._sleep = tidur_asli
+    cek("claim penuh di-throttle: maks 8 start lalu istirahat",
+        len(starts3) == 8 and tidur.count(5) >= 7
+        and acc["queue"] == [])
+    # pacing submit: jeda minimal 5s per akun, 1s global (Egi:
+    # nembak tugas tidak bisa beruntun, jeda submit minimal 5s)
+    cek("next_submit_slot: akun 5s, global 1s, bebas kalau lama",
+        eng.next_submit_slot(100.0, 100.0, 101.0) == 105.0
+        and eng.next_submit_slot(None, 100.0, 100.5) == 101.0
+        and eng.next_submit_slot(100.0, 90.0, 200.0) == 200.0
+        and eng.SUBMIT_GAP >= 5)
+    e.submit_last.clear()
+    e.submit_global = 0.0
+    tidur.clear()
+    e._pace_submit(acc, e.generation)          # pertama: langsung
+    e._pace_submit(acc, e.generation)          # kedua: tunggu ~5s
+    lain = dict(acc, nama="tes2")
+    e._pace_submit(lain, e.generation)         # akun lain: global
+    cek("pace submit: beruntun ditahan >=5s, akun lain kena global",
+        len(tidur) == 2 and 4.5 < tidur[0] <= 5.0
+        and 5.5 < tidur[1] <= 6.0
+        and e.submit_last["tes2"] - e.submit_last["tes1"] >= 1.0)
 
 
 # proxy sticky per akun (format DataImpulse sama kayak app Android)
@@ -472,6 +561,568 @@ with tempfile.TemporaryDirectory() as td:
         acc["proxy_salt"] == 3 and hidup == ["lucia", "lucia"]
         and "di-restart" in msg
         and acc["_rt"]["status"] != "dimatikan")
+
+# rotasi IP otomatis: 429/koneksi gagal -> IP baru, retry tugas sama;
+# FeedbackRequired/challenge TIDAK rotasi (STOP/istirahat)
+cek("perlu_ganti_ip: 429 + koneksi ya, feedback/challenge tidak",
+    eng.perlu_ganti_ip("ClientThrottledError: 429 Too Many Requests")
+    and eng.perlu_ganti_ip(
+        "ClientConnectionError: SSLError curl transport failed")
+    and not eng.perlu_ganti_ip("FeedbackRequired: feedback_required")
+    and not eng.perlu_ganti_ip("AccountSuspended: challenge_required")
+    and not eng.perlu_ganti_ip("gagal sekali"))
+with tempfile.TemporaryDirectory() as td:
+    st = eng.Store(os.path.join(td, "accounts.json"))
+    acc = eng.normalize_account(
+        {"nama": "rotasi1", "sessionid": "s", "cookie_kd": "k",
+         "cookie_token": "t", "account_id": 123})
+    acc["_rt"] = {"status": "antri", "target": "-", "info": "",
+                  "jeda_sampai": 0, "macet_count": 0}
+    st.accounts.append(acc)
+    st.settings.update(paralel=5, jeda_menit=6, proxy_on=True,
+                       proxy_host="gw.dataimpulse.com", proxy_port=823,
+                       proxy_user="user123__cr.id",
+                       proxy_pass="rahasia-dummy")
+    kejadian = []
+    e = eng.Engine(st, kejadian.append)
+    e.show_profile = lambda a, force=False: None
+    eng.ig.check_account = lambda a, proxy=None: {"status": "aktif"}
+    tidur = []
+    e._sleep = lambda sec, a=None, gen=None: tidur.append(sec) or True
+    e._post = lambda a, path, body=None: (
+        {"ok": True, "submit_after_sec": 0, "attempts_max": 1}
+        if path.endswith("/start") else {"code": "queued"})
+    e._ambil_tugas = lambda a: [
+        {"row": {"id": 55, "target": "@sama", "reward": 1},
+         "action": "follow"}]
+    # 429 sekali -> rotasi 1x -> sukses tugas yang sama
+    coba = [0]
+
+    def action_429(act, target, a, proxy=None):
+        coba[0] += 1
+        if coba[0] == 1:
+            return {"status": "stop",
+                    "info": "ClientThrottledError: 429 Too Many Requests"}
+        a["enabled"] = False
+        return {"status": "ok", "info": "follow OK"}
+    eng.ig.do_action = action_429
+    e._jalan_isi(acc, e.generation)
+    cek("429: ganti IP otomatis 1x, retry tugas sama, Q tercatat",
+        coba[0] == 2 and acc["proxy_salt"] == 1
+        and acc["queue"] == [55]
+        and any("429, ganti IP otomatis (generasi 1), retry 1/3" in k
+                for k in kejadian)
+        and any(30 <= s <= 60 for s in tidur))
+    # error koneksi terus: rotasi maks 3x lalu macet, tidak loop selamanya
+    acc.update(enabled=True, history=[], queue=[], claimed=[],
+               proxy_salt=0)
+    acc["_rt"].update(macet_count=0, info="")
+    kejadian.clear()
+    coba[0] = 0
+
+    def action_koneksi(act, target, a, proxy=None):
+        coba[0] += 1
+        if coba[0] > 6:
+            a["enabled"] = False
+        return {"status": "macet",
+                "info": "ClientConnectionError: SSLError curl "
+                        "private transport failed (SSLError)"}
+    eng.ig.do_action = action_koneksi
+    e._jalan_isi(acc, e.generation)
+    cek("koneksi gagal: rotasi maks 3x per tugas lalu macet",
+        acc["proxy_salt"] == 3
+        and sum("ganti IP otomatis" in k for k in kejadian) == 3
+        and acc["_rt"]["macet_count"] >= 1)
+    # FeedbackRequired: STOP, salt tidak naik
+    acc.update(enabled=True, history=[], queue=[], claimed=[],
+               proxy_salt=0)
+    eng.ig.do_action = lambda act, target, a, proxy=None: {
+        "status": "stop",
+        "info": "FeedbackRequired: feedback_required dibatasi"}
+    e._jalan_isi(acc, e.generation)
+    cek("FeedbackRequired: STOP tanpa rotasi IP",
+        acc["proxy_salt"] == 0 and acc["_rt"]["status"] == "STOP")
+    # proxy mati: retry tanpa salt
+    st.settings["proxy_on"] = False
+    acc.update(enabled=True, history=[], queue=[], claimed=[],
+               proxy_salt=0)
+    kejadian.clear()
+    coba[0] = 0
+    eng.ig.do_action = action_429
+    e._jalan_isi(acc, e.generation)
+    cek("proxy mati: 429 retry tanpa ganti IP, salt tetap",
+        acc["proxy_salt"] == 0 and acc["queue"] == [55]
+        and any("proxy mati, retry tanpa ganti IP" in k
+                for k in kejadian))
+
+# auto-WD: wallet dari API cabinet/wallet, balance >$0.10 submit
+WALLET_DUMMY = "0x" + "ab" * 20
+WALLET_API = "0x" + "cd" * 20
+cek("wd_amount floor sen, tepat 0.10 belum",
+    eng.wd_amount(0.1499) == 0.14 and eng.wd_amount(0.1001) == 0.10
+    and eng.wd_amount(0.10) is None and eng.wd_amount(0.05) is None
+    and eng.wd_amount(None) is None)
+cek("wallet valid + mask ujung saja",
+    eng.wallet_valid(WALLET_DUMMY)
+    and not eng.wallet_valid("0x123")
+    and eng.mask_wallet(WALLET_DUMMY) == "...ababab"
+    and eng.wd_public({"wd_auto": True, "wd_wallet": WALLET_DUMMY})
+    == {"wd_auto": True, "wd_wallet_set": True,
+        "wd_wallet_masked": "...ababab"})
+cek("Auto WD default ON",
+    eng.DEFAULT_SETTINGS["wd_auto"] is True)
+# parse cabinet/wallet dummy (bentuk respons asli terbukti)
+cab = {"ok": True, "restricted": False, "balance": 0.1499,
+       "withdraw": {"paused": False, "cooldown_until": None,
+                    "problem": None,
+                    "email": {"required": True, "verified": True},
+                    "methods": [{"id": "usdt_bep20", "min": 0.1}],
+                    "last": {"usdt_bep20": WALLET_DUMMY},
+                    "addresses": {"usdt_bep20": {
+                        "address": WALLET_API, "used": True}}},
+       "payouts": {"waiting": {"n": 0, "sum": 0}, "pending": 0,
+                   "paid": {"n": 1, "sum": 0.14}}}
+info = eng.cabinet_wallet_info(cab)
+cek("cabinet: balance + wallet addresses menang atas last",
+    info == {"balance": 0.1499, "wallet": WALLET_API,
+             "blocked": ""})
+cab2 = {"ok": True, "balance": 0.5, "withdraw": {
+    "last": {"usdt_bep20": WALLET_DUMMY}}}
+cek("cabinet: fallback wallet dari last",
+    eng.cabinet_wallet_info(cab2)["wallet"] == WALLET_DUMMY)
+for nama_c, mut in [
+        ("restricted", {"restricted": True}),
+        ("paused", {"withdraw": {"paused": True}}),
+        ("problem", {"withdraw": {"problem": "cek manual"}}),
+        ("cooldown", {"withdraw": {
+            "cooldown_until": "2999-01-01T00:00:00Z"}}),
+        ("email", {"withdraw": {"email": {
+            "required": True, "verified": False}}})]:
+    r = {"ok": True, "balance": 0.5, "withdraw": {}}
+    r.update(mut)
+    if "withdraw" in mut:
+        r["withdraw"] = mut["withdraw"]
+    cek(f"cabinet blocked: {nama_c}",
+        eng.cabinet_wallet_info(r)["blocked"] != "")
+with tempfile.TemporaryDirectory() as td:
+    st = eng.Store(os.path.join(td, "accounts.json"))
+    acc = eng.normalize_account(
+        {"nama": "wd1", "sessionid": "s", "cookie_kd": "k",
+         "cookie_token": "t", "balance": 0.1499})
+    acc["_rt"] = {"status": "jeda", "target": "-", "info": "",
+                  "jeda_sampai": 0, "macet_count": 0}
+    st.accounts.append(acc)
+    kejadian = []
+    e = eng.Engine(st, kejadian.append)
+    kirim, gets = [], []
+    state = {"bal": 0.1499, "wallet": WALLET_API, "blocked": ""}
+
+    def get_cab(a, path, referer=None):
+        gets.append((path, referer))
+        wd = {"paused": state["blocked"] == "paused",
+              "addresses": {"usdt_bep20": {
+                  "address": state["wallet"]}}}
+        return {"ok": True, "balance": state["bal"],
+                "restricted": state["blocked"] == "restricted",
+                "withdraw": wd}
+    e._get = get_cab
+
+    def post_wd(a, path, body=None, referer=None):
+        kirim.append((path, body, referer))
+        state["bal"] = 0.0099
+        return {"ok": True, "repeated": False,
+                "withdrawalId": 4242, "amount": body["amount"],
+                "fee": 0, "netAmount": body["amount"],
+                "holdUntil": "2026-12-24 03:00:00",
+                "message": "Withdrawal request submitted"}
+    e._post = post_wd
+    # tanpa override: wallet diambil dari API, langsung submit
+    st.settings.update(wd_auto=True, wd_wallet="")
+    hasil = e._withdraw(acc)
+    cek("WD wallet dari API submit $0.14 body benar",
+        hasil["status"] == "ok" and len(kirim) == 1
+        and gets[0] == ("/api/cabinet/wallet", "/wallet")
+        and kirim[0][1] == {"amount": 0.14, "method": "usdt_bep20",
+                            "wallet_address": WALLET_API, "key": ""}
+        and acc["wd_last_id"] == 4242
+        and any("WD terkirim $0.14 ke ...cdcdcd (ID 4242)" in k
+                for k in kejadian)
+        and WALLET_API not in " ".join(kejadian))
+    # balance sisa di bawah ambang: rearm + skip
+    cek("WD balance <=0.10 dilewati + rearm",
+        e._withdraw(acc)["status"] == "skip" and len(kirim) == 1
+        and acc["wd_armed"] is True)
+    # wallet belum terdaftar di pr.social: skip + log jelas
+    state.update(bal=0.50, wallet="")
+    cek("WD wallet belum terdaftar dilewati",
+        e._withdraw(acc)["status"] == "skip" and len(kirim) == 1
+        and any("wallet belum terdaftar di pr.social" in k
+                for k in kejadian))
+    # paused/restricted: ditunda, tidak submit
+    state.update(wallet=WALLET_API, blocked="paused")
+    cek("WD paused ditunda",
+        e._withdraw(acc)["status"] == "skip" and len(kirim) == 1
+        and any("WD ditunda" in k for k in kejadian))
+    state["blocked"] = "restricted"
+    cek("WD restricted ditunda",
+        e._withdraw(acc)["status"] == "skip" and len(kirim) == 1)
+    state["blocked"] = ""
+    # auto mati: skip
+    st.settings.update(wd_auto=False)
+    cek("WD auto mati dilewati",
+        e._withdraw(acc)["status"] == "skip" and len(kirim) == 1)
+    # override menang atas wallet API
+    st.settings.update(wd_auto=True, wd_wallet=WALLET_DUMMY)
+    state["bal"] = 0.25
+    hasil = e._withdraw(acc)
+    cek("WD override menang atas wallet API",
+        hasil["status"] == "ok"
+        and kirim[-1][1]["wallet_address"] == WALLET_DUMMY)
+    # repeated: tercatat, submit berikutnya ditahan
+    state["bal"] = 0.25
+    e._post = lambda a, path, body=None, referer=None: {
+        "ok": True, "repeated": True, "withdrawalId": 4242,
+        "amount": 0.25, "message": "already"}
+    hasil = e._withdraw(acc)
+    cek("WD repeated tercatat, submit berikutnya ditahan",
+        hasil["status"] == "ok"
+        and any("sudah pernah diajukan" in k for k in kejadian)
+        and e._withdraw(acc)["status"] == "skip")
+    # insufficient: error code + balance respons + cooldown
+    acc.update(wd_armed=True, wd_error_time=0)
+    state["bal"] = 0.20
+    e._post = lambda a, path, body=None, referer=None: {
+        "error": "Insufficient balance",
+        "code": "INSUFFICIENT_BALANCE", "balance": 0.0037}
+    hasil = e._withdraw(acc)
+    cek("WD insufficient: error + balance diperbarui + cooldown",
+        hasil["status"] == "error" and acc["balance"] == 0.0037
+        and any("INSUFFICIENT_BALANCE" in k for k in kejadian)
+        and e._withdraw(acc)["status"] == "skip")
+    # log withdraw terpisah: file data/wd-log.json, semua status
+    log_path = os.path.join(td, "wd-log.json")
+    with open(log_path) as f:
+        log_file = json.load(f)
+    status_log = [r["status"] for r in log_file]
+    cek("log WD tertulis: submitted/repeated/error/skipped",
+        status_log.count("submitted") == 2
+        and status_log.count("repeated") == 1
+        and status_log.count("error") == 1
+        and status_log.count("skipped") >= 4
+        and all(r["account"] == "wd1" and r["time"] > 0
+                for r in log_file))
+    sub = [r for r in log_file if r["status"] == "submitted"][0]
+    cek("log WD submitted: amount/ID/wallet tersamar, tanpa wallet utuh",
+        sub["amount"] == 0.14 and sub["withdrawal_id"] == 4242
+        and sub["wallet_masked"] == "...cdcdcd"
+        and WALLET_API not in json.dumps(log_file)
+        and WALLET_DUMMY not in json.dumps(log_file))
+    err = [r for r in log_file if r["status"] == "error"][0]
+    cek("log WD error: code + amount percobaan tercatat",
+        err["code"] == "INSUFFICIENT_BALANCE"
+        and err["amount"] == 0.20)
+    pub = st.wd_log_public(50)
+    cek("log WD totals: hari ini = total, repeated tidak dobel",
+        pub["totals"]["today"] == pub["totals"]["all"] == 0.39
+        and pub["totals"]["all_count"] == 2
+        and pub["records"][0]["status"] == "skipped"
+        and pub["total_records"] == len(log_file))
+    cek("export log WD JSON masked saja",
+        WALLET_API not in st.wd_log_export_json()
+        and json.loads(st.wd_log_export_json())["kind"] == "wd-log")
+    # dedupe skip sama <1 jam + cap 500 + reload dari file
+    n0 = len(st.wd_log)
+    st.record_wd("wd1", "skipped", message="alasan sama")
+    st.record_wd("wd1", "skipped", message="alasan sama")
+    cek("log WD skip sama didedupe",
+        len(st.wd_log) == n0 + 1)
+    for i in range(600):
+        st.record_wd("cap", "error", message=f"e{i}", code="X")
+    cek("log WD cap 500",
+        len(st.wd_log) == 500
+        and st.wd_log[-1]["message"] == "e599")
+    st3 = eng.Store(os.path.join(td, "accounts.json"))
+    cek("log WD reload dari file sesudah restart",
+        len(st3.wd_log) == 500)
+    # export tidak bawa override, import mempertahankan lokal
+    cek("export tidak bawa wallet override",
+        WALLET_DUMMY not in st.export_json())
+    st.import_json(st.export_json())
+    cek("import mempertahankan wallet override lokal",
+        st.settings["wd_wallet"] == WALLET_DUMMY)
+
+# perbaiki sesi mati: import session IG saja, cookie lama tetap,
+# akun otomatis coba lagi; UI Riwayat + badge/tombol PERBAIKI SESI
+import dashboard as dash
+with tempfile.TemporaryDirectory() as td:
+    st = eng.Store(os.path.join(td, "accounts.json"))
+    acc = eng.normalize_account({
+        "nama": "sesiMati1", "sessionid": "sesi-lama",
+        "cookie_token": "token-lama", "cookie_kd": "kd-lama",
+        "cookie_door": "new", "sesi_mati": True})
+    acc["_rt"] = {"status": "SESI MATI", "target": "-",
+                  "info": "LoginRequired", "jeda_sampai": 0,
+                  "macet_count": 0}
+    st.accounts.append(acc)
+    st.save()
+    mulai = []
+
+    class FakeEngine:
+        store = st
+
+        def start_account(self, nama):
+            mulai.append(nama)
+            return f"{nama} mulai jalan."
+
+        def pasang_cookie(self, a, cookie):
+            raise AssertionError("cookie kosong tidak boleh dipasang")
+
+    msg = dash.import_sesi(FakeEngine(), {
+        "username": "sesiMati1", "cookie": "",
+        "text": json.dumps({"authorization_data": {
+            "sessionid": "sesi-baru", "ds_user_id": 777},
+            "cookies": {"csrftoken": "csrf-baru"}})})
+    cek("perbaiki sesi: cookie pr.social lama dipertahankan",
+        acc["cookie_token"] == "token-lama"
+        and acc["cookie_kd"] == "kd-lama"
+        and acc["sessionid"] == "sesi-baru"
+        and acc["sesi_mati"] is False
+        and eng.account_state(acc) == "LENGKAP")
+    cek("perbaiki sesi: status reset + otomatis coba lagi",
+        acc["_rt"]["status"] == "antri" and mulai == ["sesiMati1"]
+        and "Otomatis coba lagi" in msg
+        and "cookie pr.social lama tetap dipakai" in msg)
+cek("UI Riwayat + PERBAIKI SESI + badge SESI MATI",
+    "<h2>Riwayat</h2>" in dash.DASH_HTML
+    and "Kejadian terakhir" not in dash.DASH_HTML
+    and "PERBAIKI SESI" in dash.DASH_HTML
+    and "sesibadge" in dash.DASH_HTML
+    and "perbaikiSesi" in dash.DASH_HTML)
+
+
+# tambah/perbaiki via sessionid (port DB acc v3.0.15, terbukti Yuki)
+import ig as igmod
+cek("parse sessionid polos %3A",
+    igmod.parse_session_input("123%3Aabcdef%3A12")
+    == {"sessionid": "123:abcdef:12"})
+cek("parse cookie string lengkap",
+    igmod.parse_session_input(
+        "mid=m1; sessionid=123%3Aabc%3A1; ds_user_id=123")
+    == {"mid": "m1", "sessionid": "123:abc:1",
+        "ds_user_id": "123"})
+_out_sid = json.loads(igmod.login_sessionid(
+    "dummy", "YukiZaraValentina497.json", "{}"))
+cek("sessionid nama file ditolak, tidak bocor di error",
+    _out_sid["ok"] is False
+    and "YukiZaraValentina497.json" not in _out_sid["error"])
+with tempfile.TemporaryDirectory() as td:
+    st = eng.Store(os.path.join(td, "accounts.json"))
+    acc = eng.normalize_account({
+        "nama": "sidMati1", "sessionid": "sesi-lama",
+        "cookie_token": "token-lama", "cookie_kd": "kd-lama",
+        "cookie_door": "new", "sesi_mati": True,
+        "checkpoint_recheck_at": 9999999999})
+    acc["_rt"] = {"status": "SESI MATI", "target": "-",
+                  "info": "LoginRequired", "jeda_sampai": 0,
+                  "macet_count": 0}
+    st.accounts.append(acc)
+    st.save()
+    mulai = []
+    SID_RAHASIA = "777:rahasia-sessionid-dummy:12"
+
+    class FakeEngineSid:
+        store = st
+
+        def start_account(self, nama):
+            mulai.append(nama)
+            return f"{nama} mulai jalan."
+
+        def pasang_cookie(self, a, cookie):
+            raise AssertionError(
+                "cookie kosong tidak boleh dipasang")
+
+    _asli_login_sid = dash.ig.login_sessionid_account
+    dash.ig.login_sessionid_account = lambda u, raw, a, proxy=None: {
+        "ok": True, "username": u,
+        "settings": {"authorization_data":
+                     {"sessionid": "sesi-sid-baru"}},
+        "sessionid": "sesi-sid-baru", "ds_user_id": "777",
+        "csrftoken": "csrf-sid", "auth_token": "", "mid": "mid-sid"}
+    try:
+        msg = dash.tambah_sessionid(FakeEngineSid(), {
+            "username": "sidMati1", "sessionid": SID_RAHASIA,
+            "cookie": ""})
+        cek("sessionid perbaiki: cookie lama tetap + auto jalan",
+            acc["cookie_token"] == "token-lama"
+            and acc["cookie_kd"] == "kd-lama"
+            and acc["sessionid"] == "sesi-sid-baru"
+            and acc["sesi_mati"] is False
+            and acc["checkpoint_recheck_at"] == 0
+            and acc["_rt"]["status"] == "antri"
+            and mulai == ["sidMati1"]
+            and "terverifikasi hidup" in msg
+            and "cookie pr.social lama tetap dipakai" in msg)
+        msg2 = dash.tambah_sessionid(FakeEngineSid(), {
+            "username": "sidBaru1", "sessionid": SID_RAHASIA,
+            "cookie": ""})
+        baru = st.find("sidBaru1")
+        cek("sessionid akun baru tanpa cookie: BELUM COOKIE",
+            baru is not None and "BELUM COOKIE" in msg2
+            and eng.account_state(baru) != "LENGKAP")
+        dash.ig.login_sessionid_account = \
+            lambda u, raw, a, proxy=None: {
+                "ok": False,
+                "error": "AssertionError: Invalid sessionid | "
+                         "Sessionid ditolak"}
+        msg3 = dash.tambah_sessionid(FakeEngineSid(), {
+            "username": "sidGagal1", "sessionid": SID_RAHASIA,
+            "cookie": ""})
+        cek("sessionid gagal: akun baru tidak tertinggal",
+            st.find("sidGagal1") is None and "GAGAL" in msg3)
+        msg4 = dash.tambah_sessionid(FakeEngineSid(), {
+            "username": "sidMati1", "sessionid": SID_RAHASIA,
+            "cookie": ""})
+        cek("sessionid gagal: sesi lama tidak ditimpa",
+            acc["sessionid"] == "sesi-sid-baru" and "GAGAL" in msg4)
+    finally:
+        dash.ig.login_sessionid_account = _asli_login_sid
+    cek("sessionid tidak bocor ke pesan/Riwayat",
+        SID_RAHASIA not in (msg + msg2 + msg3 + msg4)
+        and all(SID_RAHASIA not in t for _, t in dash.EVENTS))
+cek("UI Tambah/Perbaiki via Sessionid kolom tersembunyi",
+    "Tambah / Perbaiki Akun via Sessionid" in dash.DASH_HTML
+    and 'id="sessionid_box"' in dash.DASH_HTML
+    and 'id="sid_input" type="password"' in dash.DASH_HTML
+    and "LOGIN SESSIONID" in dash.DASH_HTML
+    and "tambahSessionid" in dash.DASH_HTML
+    and "/api/sessionid" in dash.DASH_HTML)
+
+cek("UI tab + list ringkas + cari/filter + expand",
+    all(t in dash.DASH_HTML for t in
+        ["tab-akun", "tab-logwd", "tab-riwayat", "tab-setting",
+         "akun_search", "akunFilter", "toggleAkun", "expandedAkun",
+         "stickyhead", "Sesi Mati", "renderAccounts",
+         ".tabpanel{display:none!important}",
+         "#cards{display:flex!important;flex-direction:column",
+         "TOTAL SALDO", "rowq", "stopcard"])
+    and ".tabs{" not in dash.LOGIN_HTML
+    and "repeat(3,1fr)" not in dash.DASH_HTML
+    and "repeat(2,1fr)" not in dash.DASH_HTML)
+cek("stats id span valid, tidak ada teks literal id=",
+    all(f'<span id="st_{k}">0</span>' in dash.DASH_HTML
+        for k in ["aktif","jeda","stop","macet","wd"])
+    and '</i> id="st_' not in dash.DASH_HTML)
+# Q macet 24 Des: rebutan claim antar akun + penuh cache + prune Q
+with tempfile.TemporaryDirectory() as td:
+    st = eng.Store(os.path.join(td, "accounts.json"))
+    a1 = eng.normalize_account({"nama": "q1", "sessionid": "s",
+        "cookie_kd": "k", "cookie_token": "t", "account_id": 1})
+    a2 = eng.normalize_account({"nama": "q2", "sessionid": "s",
+        "cookie_kd": "k", "cookie_token": "t", "account_id": 2})
+    for a in (a1, a2):
+        a["_rt"] = {"status": "antri", "target": "-", "info": "",
+                    "jeda_sampai": 0, "macet_count": 0}
+        st.accounts.append(a)
+    e = eng.Engine(st, lambda t: None)
+    a2["queue"] = [101]                 # sudah di-Q akun lain
+    e.task_inflight[102] = "q2"         # lagi dikerjain akun lain
+    e.penuh_cache["q1"] = {103: time.time() + 600}   # SLOTS_TAKEN
+    a1["queue"] = [104]                 # sudah di-Q sendiri
+    rows = {1: [{"id": i, "target": f"@t{i}", "reward": 9 - i,
+                 "action": "follow", "left": 9999}
+                for i in (101, 102, 103, 104)],
+            2: [{"id": 201, "target": "@bebas", "reward": 1,
+                 "action": "follow", "left": 9999}]}
+    e._ambil_rows = lambda a, action, page=1: \
+        rows.get(page, []) if action == "follow" else []
+    hasil = e._ambil_tugas(a1)
+    cek("ambil tugas: skip rebutan/penuh/Q, ambil halaman 2",
+        [t["row"]["id"] for t in hasil] == [201])
+    # filter tersisa >500 (Egi 24 Des): 500 pas ditolak, 501 lolos,
+    # left hilang/invalid ditolak, page dalam dicari sampai 9
+    cek("left_ok batas 500/501/hilang",
+        not eng.left_ok({"left": 500})
+        and eng.left_ok({"left": 501})
+        and not eng.left_ok({"left": 47})
+        and not eng.left_ok({})
+        and not eng.left_ok({"left": "banyak"}))
+    halaman = []
+    rows2 = {1: [{"id": 301, "target": "@a", "reward": 5,
+                   "action": "follow", "left": 500},
+                  {"id": 302, "target": "@b", "reward": 4,
+                   "action": "follow", "left": 96}],
+             2: [{"id": 303, "target": "@c", "reward": 3,
+                  "action": "follow", "left": 258}],
+             3: [{"id": 304, "target": "@d", "reward": 2,
+                  "action": "follow", "left": 2498}]}
+    def ambil2(a, action, page=1):
+        if action == "follow":
+            halaman.append(page)
+            return rows2.get(page, [])
+        return []
+    e._ambil_rows = ambil2
+    hasil = e._ambil_tugas(a1)
+    cek("filter left>500: page 1-2 habis, dapat di page 3",
+        [t["row"]["id"] for t in hasil] == [304]
+        and halaman == [1, 2, 3, 4])  # page 4 kosong: berhenti
+    # tidak ada yang >500 sampai page 9: kosong (caller nunggu)
+    halaman.clear()
+    rows3 = {p: [{"id": 400 + p, "target": "@x", "reward": 1,
+                  "action": "follow", "left": 100}]
+             for p in range(1, 10)}
+    e._ambil_rows = lambda a, action, page=1: \
+        (halaman.append(page) or rows3.get(page, [])) \
+        if action == "follow" else []
+    hasil = e._ambil_tugas(a1)
+    cek("left<=500 semua: kosong sesudah page 9",
+        hasil == [] and halaman == list(range(1, 10)))
+    # reserve konflik: penuh tanpa panggil /start
+    e.task_inflight[201] = "q2"
+    panggil = []
+    e._post = lambda a, path, body=None: panggil.append(path) or {}
+    hasil, executed = e._kerjakan(
+        a1, {"row": {"id": 201, "target": "@bebas"}, "action": "follow"},
+        "@bebas")
+    cek("tugas inflight akun lain: penuh tanpa start",
+        (hasil, executed) == ("penuh", False) and not panggil)
+    # prune Q >2 jam
+    a1["queue"] = [1, 2]
+    a1["queue_ts"] = {"1": time.time() - 8000, "2": time.time()}
+    e._prune_queue(a1)
+    cek("prune Q lama >2 jam", a1["queue"] == [2])
+    # checkpoint/suspend: istirahat 1 jam, recheck 1x, tidak hammer
+    cek("is_checkpoint klasifikasi",
+        eng.is_checkpoint("AccountSuspended: challenge_required")
+        and eng.is_checkpoint("ChallengeRequired checkpoint")
+        and not eng.is_checkpoint("FeedbackRequired feedback_required")
+        and not eng.is_checkpoint("ClientConnectionError"))
+    log = []
+    e.notify = log.append
+    e._tandai_checkpoint(a1, "AccountSuspended: challenge_required")
+    cek("checkpoint parkir 1 jam status STOP",
+        a1["_rt"]["status"] == "STOP"
+        and 3500 < a1["checkpoint_recheck_at"] - time.time() <= 3600
+        and any("istirahat 1 jam" in t for t in log))
+    e.running = True
+    e._submit = lambda a: log.append("submit:" + a["nama"])
+    cek("recheck belum waktunya: tidak jalan",
+        e._recheck_checkpoint_once() == [])
+    a1["checkpoint_recheck_at"] = time.time() - 1
+    a2["_rt"]["status"] = "STOP"
+    a2["checkpoint_recheck_at"] = time.time() - 1
+    mulai = e._recheck_checkpoint_once()
+    cek("recheck jatuh tempo: 1 akun saja (stagger)",
+        mulai == ["q1"] and "submit:q1" in log
+        and "submit:q2" not in log
+        and any("recheck checkpoint otomatis" in t for t in log))
+    a2["enabled"] = False
+    cek("recheck akun dimatikan: dilewati",
+        e._recheck_checkpoint_once() == [])
+    e.running = False
+    a2["enabled"] = True
+    cek("recheck engine berhenti: tidak jalan",
+        e._recheck_checkpoint_once() == [])
+
 
 print()
 print("SEMUA LULUS" if not gagal else f"GAGAL: {gagal}")

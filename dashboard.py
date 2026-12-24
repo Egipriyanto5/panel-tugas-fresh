@@ -74,11 +74,12 @@ def status_dict(engine):
         "settings": {"paralel": s["paralel"], "max_jam": s["max_jam"],
                      "max_hari": s["max_hari"],
                      "jeda_menit": s["jeda_menit"],
-                     **eng.proxy_public(s)},
+                     **eng.proxy_public(s), **eng.wd_public(s)},
         "accounts": accounts,
         "telegram_on": TELEGRAM_ON,
         "events": [{"time": int(t), "text": x}
                    for t, x in reversed(list(EVENTS))],
+        "wd_log": store.wd_log_public(50),
         "server_time": int(now),
     }
 
@@ -86,21 +87,32 @@ def status_dict(engine):
 LOGIN_HTML = """<!doctype html><html lang="id"><head>
 <meta charset="utf-8"><meta name="viewport"
 content="width=device-width,initial-scale=1">
-<title>Panel Tugas - Login</title><style>
-*{box-sizing:border-box}body{margin:0;background:#070B12;color:#F2F6FA;
-font-family:system-ui,sans-serif;display:flex;align-items:center;
-justify-content:center;min-height:100vh}
-.card{background:#121A26;border:1px solid #1E2A3A;border-radius:18px;
-padding:28px;width:min(92vw,360px)}
-h1{margin:0 0 4px;font-size:26px}.sub{color:#8B98A9;margin:0 0 20px;
+<title>Panel Tugas - Login</title><style>*{box-sizing:border-box}body{margin:0;color:#F2F6FA;
+font-family:system-ui,-apple-system,sans-serif;display:flex;align-items:center;
+justify-content:center;min-height:100vh;padding:16px;
+background:radial-gradient(900px 500px at 15% -10%,rgba(46,230,168,.22),transparent 60%),
+radial-gradient(800px 500px at 110% 110%,rgba(63,120,255,.25),transparent 60%),
+linear-gradient(160deg,#0A1120,#070B12 55%,#0B1524)}
+.card{background:rgba(18,26,38,.72);backdrop-filter:blur(14px);
+border:1px solid rgba(255,255,255,.09);border-radius:24px;
+padding:32px 28px;width:min(92vw,380px);
+box-shadow:0 24px 60px rgba(0,0,0,.5)}
+.logo{width:54px;height:54px;border-radius:16px;display:flex;
+align-items:center;justify-content:center;font-size:26px;font-weight:900;
+color:#05231A;background:linear-gradient(135deg,#2EE6A8,#37C8E6);
+box-shadow:0 10px 26px rgba(46,230,168,.35);margin-bottom:16px}
+h1{margin:0 0 4px;font-size:28px;letter-spacing:-.5px}.sub{color:#93A4B8;margin:0 0 20px;
 font-size:14px}
-input{width:100%;padding:13px;border-radius:12px;border:1px solid
-#1E2A3A;background:#0D1420;color:#F2F6FA;font-size:16px}
-button{width:100%;margin-top:14px;padding:13px;border:0;
-border-radius:12px;background:#2EE6A8;color:#05231A;font-size:16px;
-font-weight:700}
-.err{color:#FF5A5A;font-size:14px;margin:12px 0 0}
+input{width:100%;padding:14px;border-radius:14px;border:1px solid
+rgba(255,255,255,.1);background:rgba(10,17,28,.8);color:#F2F6FA;font-size:16px;outline:none}
+input:focus{border-color:#2EE6A8;box-shadow:0 0 0 3px rgba(46,230,168,.18)}
+button{width:100%;margin-top:14px;padding:14px;border:0;cursor:pointer;
+border-radius:14px;background:linear-gradient(135deg,#2EE6A8,#25C98F);color:#05231A;font-size:16px;
+font-weight:800;box-shadow:0 10px 24px rgba(46,230,168,.28)}
+button:active{transform:scale(.98)}
+.err{color:#FF7A7A;font-size:14px;margin:12px 0 0}
 </style></head><body><form class="card" method="post" action="/login">
+<div class="logo">P</div>
 <h1>Panel Tugas</h1><p class="sub">Masukkan password dashboard</p>
 <input type="password" name="password" autofocus
 autocomplete="current-password" placeholder="Password">
@@ -111,101 +123,221 @@ __ERR__
 DASH_HTML = """<!doctype html><html lang="id"><head>
 <meta charset="utf-8"><meta name="viewport"
 content="width=device-width,initial-scale=1">
-<title>Panel Tugas</title><style>
-*{box-sizing:border-box}body{margin:0;background:#070B12;color:#F2F6FA;
-font-family:system-ui,sans-serif;padding:18px 14px 90px}
+<title>Panel Tugas</title><style>*{box-sizing:border-box}
+body{margin:0;color:#F2F6FA;font-family:system-ui,-apple-system,sans-serif;
+padding:18px 14px 90px;min-height:100vh;
+background:radial-gradient(1000px 520px at 10% -8%,rgba(46,230,168,.18),transparent 60%),
+radial-gradient(900px 560px at 108% 12%,rgba(63,120,255,.20),transparent 60%),
+radial-gradient(700px 500px at 50% 115%,rgba(124,92,214,.14),transparent 60%),
+linear-gradient(165deg,#0A1120,#070B12 55%,#0B1524);background-attachment:fixed}
 .wrap{max-width:1100px;margin:0 auto}
-.head{display:flex;justify-content:space-between;align-items:center}
-h1{margin:0;font-size:30px}
-.pill{border:1px solid #2EE6A8;color:#2EE6A8;border-radius:999px;
-padding:6px 14px;font-size:13px;font-weight:700}
-.pill.off{border-color:#8B98A9;color:#8B98A9}
-.sub{color:#8B98A9;margin:6px 0 16px;font-size:14px}
-.controls{display:flex;gap:10px;margin:0 0 16px}
-.controls button{flex:1;padding:14px 0;border:0;border-radius:14px;
-font-size:15px;font-weight:800;cursor:pointer}
-.jalan{background:#2EE6A8;color:#05231A}
-.cek{background:#263242;color:#F2F6FA}
-.stop{background:#2A1218;color:#FF5A5A}
-.card{background:#121A26;border:1px solid #1E2A3A;border-radius:18px;
-padding:16px;margin:0 0 12px}
-.card.active{border-color:#14532d;background:#0d1f18}
-.card.off{opacity:.55}
-.st.dimatikan{color:#8B98A9}
-.cardbtns .on{background:#2EE6A8;color:#05231A}
-.cardbtns .offbtn{background:#2A1218;color:#FF5A5A}
+.hero{background:rgba(18,26,38,.66);backdrop-filter:blur(16px);
+border:1px solid rgba(255,255,255,.09);border-radius:24px;
+padding:20px 22px;margin-bottom:14px;box-shadow:0 20px 50px rgba(0,0,0,.42)}
+.head{display:flex;justify-content:space-between;align-items:center;gap:10px}
+.brand{display:flex;align-items:center;gap:13px;min-width:0}
+.logo{width:48px;height:48px;flex:0 0 48px;border-radius:15px;display:flex;
+align-items:center;justify-content:center;font-size:23px;font-weight:900;
+color:#05231A;background:linear-gradient(135deg,#2EE6A8,#37C8E6);
+box-shadow:0 10px 24px rgba(46,230,168,.32)}
+h1{margin:0;font-size:27px;letter-spacing:-.5px;line-height:1.1}
+.clock{color:#93A4B8;font-size:13px;margin-top:2px}
+.pill{border:1px solid rgba(46,230,168,.55);color:#2EE6A8;border-radius:999px;
+padding:7px 15px;font-size:13px;font-weight:800;white-space:nowrap;
+background:rgba(46,230,168,.1);box-shadow:0 0 18px rgba(46,230,168,.15)}
+.pill.off{border-color:rgba(255,255,255,.18);color:#93A4B8;background:rgba(255,255,255,.04);box-shadow:none}
+.totalrow{display:flex;align-items:flex-end;gap:14px;margin-top:16px;flex-wrap:wrap}
+.totalbal{font-size:40px;font-weight:900;letter-spacing:-1px;line-height:1;
+background:linear-gradient(92deg,#2EE6A8,#37C8E6);-webkit-background-clip:text;
+background-clip:text;color:transparent}
+.totallabel{color:#93A4B8;font-size:13px;padding-bottom:5px}
+.sub{color:#93A4B8;margin:6px 0 0;font-size:14px}
+.stats{display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin:0 0 14px}
+.stat{background:rgba(18,26,38,.66);backdrop-filter:blur(14px);
+border:1px solid rgba(255,255,255,.08);border-radius:18px;padding:13px 8px;
+text-align:center;box-shadow:0 12px 30px rgba(0,0,0,.32)}
+.stat b{display:block;font-size:23px;font-weight:900;line-height:1.1}
+.stat span{color:#93A4B8;font-size:11px;font-weight:700;letter-spacing:.4px}
+.stat.mint b{color:#2EE6A8}.stat.amber b{color:#FFC24B}
+.stat.red b{color:#FF7A7A}.stat.blue b{color:#5EB1F2}.stat.gold b{color:#FFD166}
+.controls{display:flex;gap:10px;margin:0 0 14px}
+.controls button{flex:1;padding:15px 0;border:0;border-radius:16px;
+font-size:15px;font-weight:800;cursor:pointer;transition:transform .08s,filter .15s}
+.controls button:hover{filter:brightness(1.08)}
+.controls button:active{transform:scale(.97)}
+.jalan{background:linear-gradient(135deg,#2EE6A8,#25C98F);color:#05231A;
+box-shadow:0 12px 28px rgba(46,230,168,.28)}
+.cek{background:rgba(38,50,66,.85);color:#F2F6FA;border:1px solid rgba(255,255,255,.09)!important}
+.stop{background:rgba(255,90,90,.13);color:#FF7A7A;border:1px solid rgba(255,90,90,.3)!important}
+.card{background:rgba(18,26,38,.68);backdrop-filter:blur(14px);
+border:1px solid rgba(255,255,255,.08);border-radius:20px;
+padding:16px;margin:0 0 12px;box-shadow:0 14px 34px rgba(0,0,0,.34);
+transition:border-color .2s,transform .15s}
+.card:hover{transform:translateY(-2px)}
+.card.active{border-color:rgba(46,230,168,.45);
+box-shadow:0 14px 34px rgba(0,0,0,.34),0 0 0 1px rgba(46,230,168,.12),0 8px 26px rgba(46,230,168,.1)}
+.card.off{opacity:.52}
+.card.wdready{border-color:rgba(255,209,102,.5)}
 .row{display:flex;align-items:center;gap:12px}
-.avatar{width:52px;height:52px;border-radius:50%;flex:0 0 52px;
+.avatar{width:52px;height:52px;border-radius:16px;flex:0 0 52px;
 display:flex;align-items:center;justify-content:center;font-size:22px;
-font-weight:800;color:#fff}
+font-weight:800;color:#fff;box-shadow:inset 0 1px 0 rgba(255,255,255,.25)}
 .name{font-weight:700;font-size:16px;word-break:break-all;flex:1}
-.st{border-radius:999px;padding:5px 12px;font-size:12px;
-font-weight:700;background:#263242;color:#8B98A9;white-space:nowrap}
-.st.jeda,.st.cooldown,.st.nunggu,.st.penuh{color:#FFC24B}.st.follow,.st.like,.st.kerja{color:#2EE6A8}
-.st.macet,.st.STOP,.st.ERROR{color:#FF5A5A}
-.bar{height:5px;background:#263242;border-radius:99px;margin:12px 0 4px;
-overflow:hidden}.bar i{display:block;height:100%;background:#2EE6A8}
-.prog{text-align:right;color:#8B98A9;font-size:13px}
-.meta{color:#8B98A9;font-size:14px;margin-top:6px}
-.target{color:#2EE6A8;font-size:14px;margin-top:4px;
-word-break:break-all}
-.info{color:#FF5A5A;font-size:14px;margin-top:4px;
-word-break:break-all}
-.settings{background:#121A26;border:1px solid #1E2A3A;
-border-radius:18px;padding:16px;margin-top:18px}
-.settings h2{margin:0 0 12px;font-size:17px}
+.st{border-radius:999px;padding:5px 12px;font-size:12px;font-weight:800;
+background:rgba(255,255,255,.07);color:#93A4B8;white-space:nowrap;
+border:1px solid rgba(255,255,255,.09)}
+.st.jeda,.st.cooldown,.st.nunggu,.st.penuh{color:#FFC24B;background:rgba(255,194,75,.12);border-color:rgba(255,194,75,.35)}
+.st.follow,.st.like,.st.kerja,.st.login{color:#2EE6A8;background:rgba(46,230,168,.12);border-color:rgba(46,230,168,.4)}
+.st.antri{color:#5EB1F2;background:rgba(94,177,242,.12);border-color:rgba(94,177,242,.35)}
+.st.macet,.st.STOP,.st.ERROR,.st.SESI{color:#FF7A7A;background:rgba(255,90,90,.13);border-color:rgba(255,90,90,.38)}
+.st.dimatikan{color:#93A4B8}
+.sesibadge{display:inline-block;margin-top:8px;padding:4px 11px;border-radius:999px;font-size:11px;font-weight:900;letter-spacing:.5px;color:#fff;background:linear-gradient(135deg,#E5484D,#B4232A);box-shadow:0 6px 16px rgba(229,72,77,.35)}
+.card.sesimati{border-color:rgba(229,72,77,.55)}
+.cardbtns .repair{background:linear-gradient(135deg,#FFD166,#FFB84D);color:#2A1D00;border:0}
+.wdbadge{display:inline-block;margin-top:8px;padding:4px 11px;border-radius:999px;
+font-size:11px;font-weight:900;letter-spacing:.5px;color:#2A1D00;
+background:linear-gradient(135deg,#FFD166,#FFB84D);
+box-shadow:0 6px 16px rgba(255,209,102,.3)}
+.bar{height:7px;background:rgba(255,255,255,.08);border-radius:99px;margin:12px 0 4px;overflow:hidden}
+.bar i{display:block;height:100%;border-radius:99px;
+background:linear-gradient(90deg,#2EE6A8,#37C8E6);transition:width .6s ease}
+.prog{text-align:right;color:#93A4B8;font-size:13px;font-weight:700}
+.meta{color:#A9BACD;font-size:14px;margin-top:6px}
+.meta .bal{color:#2EE6A8;font-weight:800}
+.target{color:#2EE6A8;font-size:14px;margin-top:4px;word-break:break-all}
+.info{color:#FF9A9A;font-size:14px;margin-top:6px;word-break:break-all;
+background:rgba(255,90,90,.08);border:1px solid rgba(255,90,90,.18);
+border-radius:11px;padding:7px 10px}
+.settings{background:rgba(18,26,38,.66);backdrop-filter:blur(14px);
+border:1px solid rgba(255,255,255,.08);border-radius:20px;padding:18px;
+margin-top:16px;box-shadow:0 14px 34px rgba(0,0,0,.32)}
+.settings h2{margin:0 0 12px;font-size:17px;letter-spacing:-.2px}
 .grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
-label{color:#8B98A9;font-size:13px;display:block}
-input{width:100%;margin-top:5px;padding:11px;border-radius:11px;
-border:1px solid #1E2A3A;background:#0D1420;color:#F2F6FA;
-font-size:16px}
-.save{width:100%;margin-top:12px;padding:12px;border:0;
-border-radius:12px;background:#263242;color:#F2F6FA;font-weight:700}
-#msg{color:#2EE6A8;font-size:14px;min-height:20px;margin:10px 0}
-.empty{color:#8B98A9;text-align:center;padding:30px 0;
-grid-column:1/-1}
-textarea{width:100%;margin-top:5px;padding:11px;border-radius:11px;
-border:1px solid #1E2A3A;background:#0D1420;color:#F2F6FA;
-font-size:14px;min-height:70px}
+label{color:#93A4B8;font-size:13px;display:block}
+input,textarea{width:100%;margin-top:5px;padding:11px;border-radius:12px;
+border:1px solid rgba(255,255,255,.1);background:rgba(10,17,28,.78);
+color:#F2F6FA;font-size:16px;outline:none}
+textarea{font-size:14px;min-height:70px}
+input:focus,textarea:focus{border-color:#2EE6A8;box-shadow:0 0 0 3px rgba(46,230,168,.16)}
+input[type=checkbox]{width:20px;height:20px;accent-color:#2EE6A8;margin:0}
+.save{width:100%;margin-top:12px;padding:13px;border:0;cursor:pointer;
+border-radius:13px;background:rgba(38,50,66,.9);color:#F2F6FA;font-weight:800;
+transition:filter .15s,transform .08s}
+.save:hover{filter:brightness(1.12)}.save:active{transform:scale(.98)}
+.save:disabled{opacity:.55}
+#msg{color:#2EE6A8;font-size:14px;min-height:20px;margin:4px 0 10px;font-weight:600}
+.empty{color:#93A4B8;text-align:center;padding:34px 0;grid-column:1/-1;
+background:rgba(18,26,38,.6);border:1px dashed rgba(255,255,255,.14);border-radius:20px}
 .warn{color:#FFC24B;font-size:13px}
 .cardbtns{display:flex;gap:8px;margin-top:10px}
-.cardbtns button{flex:1;padding:9px 0;border:0;border-radius:10px;
-background:#263242;color:#F2F6FA;font-size:13px;font-weight:700}
-.cardbtns .del{background:#2A1218;color:#FF5A5A}
-.ev{color:#8B98A9;font-size:13px;padding:7px 0;
-border-bottom:1px solid #1E2A3A;word-break:break-word}
-.ev b{color:#F2F6FA;font-weight:600}
-#cards{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;
-grid-auto-rows:1fr;align-items:stretch}
-#cards .card{margin:0;padding:12px;border-radius:14px;min-width:0;
-height:100%;display:flex;flex-direction:column}
-#cards .avatar{width:36px;height:36px;flex:0 0 36px;font-size:16px}
-#cards .row{gap:8px}
-#cards .name{font-size:13px}
-#cards .st{padding:3px 8px;font-size:11px}
-#cards .bar{margin:9px 0 3px}
-#cards .prog{font-size:12px}
-#cards .meta,#cards .target,#cards .info{font-size:12px}
-#cards .info{display:-webkit-box;-webkit-line-clamp:3;
--webkit-box-orient:vertical;overflow:hidden;line-height:1.35}
-#cards .cardbtns{flex-wrap:wrap;gap:6px;margin-top:auto;
-padding-top:10px}
-#cards .cardbtns button{flex:1 1 45%;padding:8px 4px;font-size:12px}
-@media(min-width:900px){
-#cards{grid-template-columns:repeat(3,1fr);gap:12px}
-#cards .cardbtns button{flex:1 1 22%}
+.cardbtns button{flex:1;padding:9px 0;border:1px solid rgba(255,255,255,.08);
+border-radius:11px;background:rgba(38,50,66,.8);color:#F2F6FA;font-size:13px;
+font-weight:700;cursor:pointer;transition:filter .15s,transform .08s}
+.cardbtns button:hover{filter:brightness(1.15)}
+.cardbtns button:active{transform:scale(.96)}
+.cardbtns .on{background:linear-gradient(135deg,#2EE6A8,#25C98F);color:#05231A;border:0}
+.cardbtns .offbtn{background:rgba(255,90,90,.13);color:#FF7A7A;border-color:rgba(255,90,90,.3)}
+.cardbtns .del{background:transparent;color:#FF7A7A;border-color:rgba(255,90,90,.25)}
+.ev{display:flex;gap:10px;align-items:flex-start;color:#A9BACD;font-size:13px;
+padding:8px 2px;border-bottom:1px solid rgba(255,255,255,.06);word-break:break-word}
+.ev:last-child{border-bottom:0}
+.ev .dot{flex:0 0 8px;width:8px;height:8px;border-radius:50%;margin-top:5px;
+background:#2EE6A8;box-shadow:0 0 10px rgba(46,230,168,.7)}
+.ev b{color:#5EB1F2;font-weight:700;white-space:nowrap;font-variant-numeric:tabular-nums}
+.wdtot{display:flex;gap:10px;flex-wrap:wrap;margin:0 0 12px}
+.wdtot div{flex:1;min-width:130px;background:rgba(255,209,102,.07);
+border:1px solid rgba(255,209,102,.25);border-radius:14px;padding:11px 13px}
+.wdtot b{display:block;font-size:20px;color:#FFD166}
+.wdtot span{color:#93A4B8;font-size:12px;font-weight:700}
+.wdfilter{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 10px}
+.wdfilter button{padding:8px 13px;border-radius:999px;cursor:pointer;
+border:1px solid rgba(255,255,255,.12);background:rgba(38,50,66,.8);
+color:#A9BACD;font-size:13px;font-weight:700}
+.wdfilter button.on{background:linear-gradient(135deg,#FFD166,#FFB84D);
+color:#2A1D00;border:0}
+.wdrow{display:flex;gap:10px;align-items:flex-start;color:#A9BACD;
+font-size:13px;padding:9px 2px;border-bottom:1px solid rgba(255,255,255,.06);
+word-break:break-word}
+.wdrow:last-child{border-bottom:0}
+.wdrow b{color:#5EB1F2;white-space:nowrap;font-variant-numeric:tabular-nums}
+.wdst{flex:0 0 auto;padding:3px 10px;border-radius:999px;font-size:11px;
+font-weight:900;letter-spacing:.4px}
+.wdst.submitted{color:#05231A;background:#2EE6A8}
+.wdst.repeated{color:#2A1D00;background:#FFD166}
+.wdst.error{color:#FF7A7A;background:rgba(255,90,90,.16)}
+.wdst.skipped{color:#93A4B8;background:rgba(255,255,255,.08)}
+.wdamt{color:#FFD166;font-weight:800;white-space:nowrap}
+@media(max-width:560px){
+ .stats{grid-template-columns:repeat(5,1fr);gap:6px}
+ .stat{padding:10px 2px;border-radius:14px}.stat b{font-size:18px}
+ .stat span{font-size:9px}
+ .totalbal{font-size:33px}h1{font-size:23px}
+ .controls button{font-size:13px;padding:13px 0}
 }
+@media(min-width:900px){#cards{grid-template-columns:1fr}}
+/* === UI demo: tab + list ringkas full width === */
+.wrap{max-width:760px}
+.hero{padding:18px}
+.brandsub{color:#93A4B8;font-size:13px;margin-top:2px}
+.saldolabel{color:#93A4B8;font-size:12px;font-weight:800;letter-spacing:1.2px;margin-top:16px}
+.totalbal{font-size:46px;color:#fff;background:none;-webkit-text-fill-color:#fff}
+.stats{margin:16px 0 0;gap:0;background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.07);border-radius:16px;padding:12px 4px}
+.stat{background:none;border:0;box-shadow:none;padding:0 2px;border-radius:0}
+.stat b{font-size:19px}.stat span{font-size:10px}
+.dotc{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:5px;vertical-align:1px}
+.tabs{display:flex;gap:6px;margin:0 0 14px;background:rgba(18,26,38,.8);border:1px solid rgba(255,255,255,.09);border-radius:18px;padding:6px}
+.tabs button{flex:1;padding:12px 2px;border-radius:13px;cursor:pointer;border:0;background:transparent;color:#A9BACD;font-size:14px;font-weight:800}
+.tabs button.on{background:rgba(46,230,168,.16);color:#2EE6A8;box-shadow:inset 0 0 0 1px rgba(46,230,168,.35)}
+.tabpanel{display:none!important}.tabpanel.on{display:block!important}
+.searchbar{margin:0 0 12px}.searchbar input{border-radius:16px;padding:14px 16px;margin:0}
+.chips{display:flex;gap:8px;flex-wrap:nowrap;overflow-x:auto;margin:0 0 14px;padding-bottom:2px;scrollbar-width:none}
+.chips button{flex:0 0 auto;padding:10px 16px;border-radius:999px;cursor:pointer;border:1px solid rgba(255,255,255,.12);background:rgba(18,26,38,.85);color:#D7E2EE;font-size:14px;font-weight:700}
+.chips button.on{background:linear-gradient(135deg,#2EE6A8,#25C98F);color:#05231A;border:0}
+#cards{display:flex!important;flex-direction:column;gap:10px;grid-template-columns:none!important}
+#cards .card{width:100%;margin:0;padding:14px 16px;border-radius:18px;cursor:pointer;height:auto}
+#cards .card:hover{transform:none}
+#cards .avatar{width:48px;height:48px;flex:0 0 48px;font-size:20px;border-radius:50%}
+#cards .row{gap:12px}
+.rowmain{flex:1;min-width:0}
+.nameline{display:flex;align-items:center;gap:8px;min-width:0}
+#cards .name{font-size:15px;font-weight:800;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;word-break:normal;flex:0 1 auto}
+.rowmeta{color:#93A4B8;font-size:12px;margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rowright{text-align:right;flex:0 0 auto}
+.rowq{color:#93A4B8;font-size:13px;font-weight:700;margin-right:10px}
+.rowbal{color:#2EE6A8;font-weight:900;font-size:16px;white-space:nowrap}
+.chev{color:#93A4B8;font-size:16px;flex:0 0 auto;transition:transform .2s}
+.card.open .chev{transform:rotate(90deg)}
+#cards .bar{margin:10px 0 0;height:5px}
+.detail{margin-top:12px;cursor:default}
+#cards .cardbtns{display:flex;flex-wrap:nowrap;gap:8px;margin-top:12px;padding-top:0}
+#cards .cardbtns button{flex:1 1 0;padding:11px 2px;font-size:13px;border-radius:13px;white-space:nowrap}
+.card.stopcard{border-color:rgba(229,72,77,.6);background:linear-gradient(180deg,rgba(229,72,77,.10),rgba(18,26,38,.68))}
+.controls{position:fixed;left:50%;transform:translateX(-50%);bottom:12px;width:min(760px,calc(100vw - 20px));z-index:80;margin:0;background:rgba(10,17,28,.92);backdrop-filter:blur(16px);border:1px solid rgba(255,255,255,.1);border-radius:20px;padding:10px;box-shadow:0 18px 44px rgba(0,0,0,.55)}
+body{padding-bottom:110px}
+@media(max-width:560px){.tabs button{font-size:12.5px;padding:11px 1px}#cards .name{font-size:13.5px}.rowq{display:none}.totalbal{font-size:38px}}
 </style></head><body><div class="wrap">
-<div class="head"><h1>Panel Tugas</h1><span class="pill" id="aktif">…</span>
-</div>
+<div class="stickyhead"><div class="hero">
+<div class="head"><div class="brand"><div class="logo">P</div>
+<div><h1>Panel Tugas</h1><div class="brandsub">Kelola &amp; pantau semua akun</div><div class="clock" id="clock">…</div></div></div>
+<span class="pill" id="aktif">…</span></div>
+<div class="saldolabel">TOTAL SALDO</div><div class="totalrow" style="margin-top:4px"><div class="totalbal" id="totalbal">$0.0000</div></div>
 <p class="sub" id="sub">memuat…</p>
+<div class="stats">
+<div class="stat mint"><b><i class="dotc" style="background:#2EE6A8"></i><span id="st_aktif">0</span></b><span>AKTIF</span></div>
+<div class="stat amber"><b><i class="dotc" style="background:#FFC24B"></i><span id="st_jeda">0</span></b><span>JEDA</span></div>
+<div class="stat red"><b><i class="dotc" style="background:#FF7A7A"></i><span id="st_stop">0</span></b><span>STOP</span></div>
+<div class="stat blue"><b><i class="dotc" style="background:#5EB1F2"></i><span id="st_macet">0</span></b><span>MACET</span></div>
+<div class="stat gold"><b><i class="dotc" style="background:#37C8E6"></i><span id="st_wd">0</span></b><span>SIAP WD</span></div>
+</div></div>
 <div class="controls">
 <button class="jalan" onclick="control('jalan')">▶ JALANKAN SEMUA</button>
 <button class="cek" onclick="control('cek')">CEK</button>
 <button class="stop" onclick="control('stop')">■ STOP SEMUA</button>
 </div>
-<div id="msg"></div>
-<div id="cards"></div>
+<div id="msg"></div></div>
+<div class="tabs" id="tabs"><button class="on" data-tab="akun" onclick="showTab('akun',this)">👤 Akun</button><button data-tab="logwd" onclick="showTab('logwd',this)">💸 Log WD</button><button data-tab="riwayat" onclick="showTab('riwayat',this)">🔔 Riwayat</button><button data-tab="setting" onclick="showTab('setting',this)">⚙️ Setting</button></div>
+<div class="tabpanel on" id="tab-akun"><div class="searchbar"><input id="akun_search" placeholder="Cari akun..." autocomplete="off" oninput="akunSearch(this.value)"></div><div class="chips" id="akun_chips"><button class="on" onclick="akunFilter('semua',this)">Semua</button><button onclick="akunFilter('jeda',this)"><i class="dotc" style="background:#FFC24B"></i>Jeda</button><button onclick="akunFilter('stop',this)"><i class="dotc" style="background:#FF7A7A"></i>STOP</button><button onclick="akunFilter('macet',this)"><i class="dotc" style="background:#B18CFF"></i>Macet</button><button onclick="akunFilter('siapwd',this)"><i class="dotc" style="background:#37C8E6"></i>Siap WD</button><button onclick="akunFilter('sesimati',this)">Sesi Mati</button></div><div id="cards"></div></div>
+<div class="tabpanel" id="tab-setting">
 <div class="settings"><h2>Tambah Akun</h2>
 <div class="grid">
 <label>Username IG (tanpa @)<input id="t_user" autocomplete="off">
@@ -225,10 +357,37 @@ saat itu juga, tidak disimpan, tidak dicatat. Login bisa 1 menit
 <button class="save" id="t_btn" onclick="tambahAkun()"
 style="background:#2EE6A8;color:#05231A">LOGIN + TAMBAH AKUN</button>
 </div>
-<div class="settings"><h2>Import Sesi (instagrapi JSON)</h2>
-<p class="sub" style="margin:0 0 10px">Buat akun yang sesinya sudah
-ada di Termux / HP. Tanpa login password, sesi langsung dipakai.
+<div class="settings" id="sessionid_box"><h2>Tambah / Perbaiki Akun via Sessionid</h2>
+<p class="sub" style="margin:0 0 10px">Dari Ig Hub/browser yang
+sudah login, tanpa password. Buat akun baru dan buat memperbaiki
+akun SESI MATI / checkpoint yang sudah lepas: tempel sessionid
+baru, cookie pr.social lama tetap dipakai (kolom cookie
+kosongkan saja). Sesudah berhasil, akun otomatis coba jalan lagi.
 Jangan jalankan akun yang sama di HP dan VPS bersamaan.</p>
+<label>Username IG (tanpa @)<input id="sid_user" autocomplete="off">
+</label>
+<label style="margin-top:10px">Sessionid / cookie string lengkap
+(kolom tersembunyi)
+<input id="sid_input" type="password" autocomplete="new-password"
+placeholder="Tempel &lt;&lt;&lt;SESSIONID&gt;&gt;&gt; di sini"></label>
+<label style="margin-top:10px">Cookie layanan OPSIONAL (JSON
+cookie-editor, door/token/kd; KOSONGKAN kalau memperbaiki akun
+lama, cookie lama tetap dipakai; akun baru tanpa cookie jadi
+BELUM COOKIE)
+<textarea id="sid_cookie"></textarea></label>
+<p class="warn">Sessionid itu akses login akun. Kolomnya
+tersembunyi, isinya tidak disimpan mentah dan tidak dicatat.
+Jangan dikirim ke siapa pun, jangan login beruntun.</p>
+<button class="save" id="sid_btn" onclick="tambahSessionid()"
+style="background:#2EE6A8;color:#05231A">LOGIN SESSIONID</button>
+</div>
+<div class="settings" id="import_sesi_box"><h2>Import Sesi (instagrapi JSON)</h2>
+<p class="sub" style="margin:0 0 10px">Buat akun baru dan buat
+memperbaiki akun SESI MATI / IG terblokir: cukup import session IG
+baru, cookie pr.social lama tetap dipakai (kolom cookie kosongkan
+saja). Tanpa login password. Sesudah import, akun otomatis coba
+jalan lagi. Jangan jalankan akun yang sama di HP dan VPS
+bersamaan.</p>
 <label>Username IG (tanpa @; kosongkan saja kalau pilih file,
 otomatis dari nama file)<input id="i_user" autocomplete="off"
 placeholder="otomatis dari nama file .json"></label>
@@ -240,7 +399,8 @@ placeholder="otomatis dari nama file .json"></label>
 onchange="sesiFileDipilih(this)">
 </label>
 <label style="margin-top:10px">Cookie layanan (JSON cookie-editor,
-door/token/kd; boleh kosong, pasang belakangan)
+door/token/kd; KOSONGKAN kalau memperbaiki sesi mati, cookie lama
+tetap dipakai)
 <textarea id="i_cookie"></textarea></label>
 <p class="warn">File session JSON itu akses login akun. Jangan
 dikirim ke siapa pun, jangan di-screenshot isinya.</p>
@@ -249,7 +409,8 @@ style="background:#2EE6A8;color:#05231A">IMPORT SESI</button>
 </div>
 <div class="settings"><h2>Backup Semua Akun</h2>
 <p class="warn">File export isinya akses login SEMUA akun.
-Jangan dikirim ke siapa pun.</p>
+Jangan dikirim ke siapa pun. Wallet WD tidak ikut export,
+demi keamanan.</p>
 <button class="save" onclick="exportAkun()">EXPORT SEMUA AKUN
 (download file)</button>
 <label style="margin-top:12px">Import file backup (dari aplikasi
@@ -257,8 +418,6 @@ Panel Tugas / VPS lain)<input id="imp_file" type="file"
 accept=".json,application/json"></label>
 <button class="save" onclick="importAkun()">IMPORT FILE ITU</button>
 </div>
-<div class="settings"><h2>Kejadian terakhir</h2>
-<div id="events"><div class="ev">Belum ada kejadian.</div></div></div>
 <div class="settings"><h2>Setting</h2><div class="grid">
 <label>Paralel akun<input id="s_paralel" type="number" min="1" max="50">
 </label>
@@ -291,10 +450,46 @@ placeholder="isi password proxy"></label>
 <p class="warn" id="proxy_pass_note">Password proxy hanya disimpan
 di server, tidak pernah ditampilkan lagi. Kosongkan kalau tidak
 mau mengganti yang sudah tersimpan.</p>
+<h2 style="margin-top:18px">Auto WD (USDT BEP20)</h2>
+<p class="sub" style="margin:0 0 10px">Balance akun lewat
+$0.10, panel langsung otomatis withdraw (jumlah dibulatkan
+ke bawah ke sen), tanpa tombol manual. Wallet tujuan diambil
+otomatis dari wallet yang terdaftar di akun pr.social itu
+sendiri, jadi tidak perlu isi apa-apa. Dicek tiap balance
+diperbarui, sesudah tugas, tiap CEK, dan berkala tiap
+5 menit.</p>
+<label style="display:flex;align-items:center;gap:10px">
+<input id="s_wd_auto" type="checkbox" style="width:auto">
+Auto WD NYALA</label>
+<label style="margin-top:10px">Wallet override (OPSIONAL,
+kosong = pakai wallet pr.social tiap akun; isi HAPUS buat
+menghapus override)
+<input id="s_wd_wallet" autocomplete="off"
+placeholder="kosong = wallet pr.social tiap akun"></label>
+<p class="warn" id="wd_wallet_note">Override hanya disimpan di
+server, yang ditampilkan cuma ujungnya, dan tidak ikut file
+export. Pastikan jaringan BEP20, salah wallet dana bisa hilang.</p>
 <button class="save" onclick="saveSettings()">SIMPAN SETTING
 </button>
 <button class="save" id="proxy_test_btn" onclick="tesProxy()"
 style="margin-top:10px">TES PROXY (cek IP keluar)</button></div>
+</div><div class="tabpanel" id="tab-logwd"><div class="settings"><h2>💸 Log Withdraw</h2>
+<div class="wdtot">
+<div><b id="wd_today">$0.00</b><span>TERKIRIM HARI INI</span></div>
+<div><b id="wd_all">$0.00</b><span>TOTAL TERKIRIM</span></div>
+</div>
+<div class="wdfilter" id="wd_filter">
+<button class="on" onclick="wdFilter('semua',this)">Semua</button>
+<button onclick="wdFilter('submitted',this)">Terkirim</button>
+<button onclick="wdFilter('repeated',this)">Sudah diajukan</button>
+<button onclick="wdFilter('error',this)">Error</button>
+<button onclick="wdFilter('skipped',this)">Dilewati</button>
+</div>
+<div id="wdlog"><div class="ev">Belum ada catatan withdraw.</div></div>
+<button class="save" onclick="exportWdLog()">EXPORT LOG WD
+(download JSON, wallet tersamar)</button></div>
+</div><div class="tabpanel" id="tab-riwayat"><div class="settings"><h2>Riwayat</h2>
+<div id="events"><div class="ev">Belum ada riwayat.</div></div></div></div>
 </div><script>
 const CSRF="__CSRF__";
 const COLORS=["#4f7ddf","#2ea86b","#c94f7c","#7c5cd6","#d98a2b",
@@ -304,16 +499,112 @@ return COLORS[h%COLORS.length]}
 function esc(s){return String(s??"").replace(/[&<>"']/g,
 c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
 let settingsLoaded=false;
+let lastData=null,searchQuery="",filterAkun="semua";
+const expandedAkun=new Set();
+function showTab(name,btn){
+ document.querySelectorAll(".tabpanel").forEach(el=>
+  el.classList.toggle("on",el.id==="tab-"+name));
+ document.querySelectorAll("#tabs button").forEach(b=>
+  b.classList.toggle("on",b.dataset.tab===name));
+}
+function akunSearch(v){searchQuery=v.trim().toLowerCase();
+ if(lastData)renderAccounts(lastData);}
+function akunFilter(f,btn){filterAkun=f;
+ document.querySelectorAll("#akun_chips button").forEach(b=>
+  b.classList.toggle("on",b===btn));
+ if(lastData)renderAccounts(lastData);}
+function toggleAkun(nama){
+ expandedAkun.has(nama)?expandedAkun.delete(nama)
+  :expandedAkun.add(nama);
+ if(lastData)renderAccounts(lastData);}
+function sesiMatiAkun(a){return a.state==="SESI MATI"||a.status==="SESI MATI"}
+function rankAkun(a){
+ if(sesiMatiAkun(a))return 0;
+ if(["STOP","ERROR"].includes(a.status))return 1;
+ if(a.status==="macet")return 2;
+ if(!a.enabled)return 3;
+ return 4;}
+function lolosFilter(a){
+ if(searchQuery&&!a.nama.toLowerCase().includes(searchQuery))
+  return false;
+ switch(filterAkun){
+  case "jeda":return["jeda","cooldown","nunggu","penuh"].includes(a.status);
+  case "stop":return["STOP","ERROR"].includes(a.status)||!a.enabled;
+  case "macet":return a.status==="macet";
+  case "siapwd":return a.balance!=null&&a.balance>0.10;
+  case "sesimati":return sesiMatiAkun(a);
+  default:return true;}}
+function renderAccounts(d){
+  const box=document.getElementById("cards");
+  if(!d.accounts.length){box.innerHTML=
+   '<div class="empty">Belum ada akun. Buka tab Setting, isi form Tambah Akun.</div>';
+   return;}
+  const list=d.accounts.filter(lolosFilter)
+   .slice().sort((x,y)=>rankAkun(x)-rankAkun(y)
+    ||x.nama.localeCompare(y.nama));
+  if(!list.length){box.innerHTML=
+   '<div class="empty">Tidak ada akun cocok dengan cari/filter ini.</div>';
+   return;}
+  box.innerHTML=list.map(a=>{
+   const pct=a.max_hari?Math.min(100,a.tugas/a.max_hari*100):0;
+   const bal=a.balance==null?"$-":"$"+a.balance.toFixed(4);
+   const jeda=a.jeda_sisa>0?" • ◷ "+a.jeda_sisa+"s":"";
+   const active=["follow","like","kerja","login"].includes(a.status);
+   const wd=a.balance!=null&&a.balance>0.10;
+   const sesiMati=sesiMatiAkun(a);
+   const open=expandedAkun.has(a.nama);
+   const nm=esc(a.nama);
+   return `<div class="card${active?" active":""}${a.enabled?"":" off"}${wd?" wdready":""}${sesiMati?" sesimati":""}${["STOP","ERROR"].includes(a.status)?" stopcard":""}${open?" open":""}" onclick="toggleAkun('${nm}')">
+    <div class="row"><div class="avatar"
+     style="background:linear-gradient(135deg,${color(a.nama)},#37C8E6)">${esc(a.nama[0].toUpperCase())}
+     </div><div class="rowmain"><div class="nameline"><span class="name">${nm}</span>
+     <span class="st ${esc(a.status)}">● ${esc(a.status)}</span></div>
+     <div class="rowmeta">A${a.a>=0?a.a:"-"} • R${a.r>=0?a.r:"-"} • ${a.tugas}/${a.max_hari}${jeda}</div></div>
+     <span class="rowq">Q${a.q}</span>
+     <span class="rowbal">${bal}</span><span class="chev">›</span></div>
+    <div class="bar"><i style="width:${pct}%"></i></div>
+    ${open?`<div class="detail" onclick="event.stopPropagation()">
+    ${sesiMati?'<span class="sesibadge">⚠ SESI MATI</span> ':""}
+    ${wd?'<span class="wdbadge">SIAP WD</span>':""}
+    <div class="target">${esc(a.status)} → ${esc(a.target)}${jeda}</div>
+    ${a.info?`<div class="info" title="${esc(a.info)}">${esc(a.info)}</div>`:""}
+    <div class="cardbtns">
+     ${sesiMati?`<button class="repair" onclick="perbaikiSesi('${nm}')">🔧 PERBAIKI SESI</button>`:""}
+     ${!a.enabled
+      ?`<button class="on" onclick="akunControl('${nm}','jalan')">▶ JALANKAN AKUN</button>`
+      :["STOP","ERROR","SELESAI"].includes(a.status)
+       ?`<button class="on" onclick="akunControl('${nm}','jalan')">▶ COBA LAGI</button>`
+       :`<button class="offbtn" onclick="akunControl('${nm}','stop')">■ STOP AKUN</button>`}
+     <button onclick="akunControl('${nm}','ganti-ip')">🌐 GANTI IP</button>
+     <button onclick="pasangCookie('${nm}')">🍪 Cookie</button>
+     <button class="del" onclick="hapusAkun('${nm}')">🗑 Hapus</button>
+    </div></div>`:""}
+   </div>`}).join("");
+}
 async function refresh(){
  try{
   const r=await fetch("/api/status");
   if(r.status===401){location.href="/login";return}
   const d=await r.json();
+  lastData=d;
   const aktif=document.getElementById("aktif");
   aktif.textContent=d.running?"● AKTIF":"BERHENTI";
   aktif.className="pill"+(d.running?"":" off");
+  document.getElementById("totalbal").textContent=
+   "$"+d.total_balance.toFixed(4);
   document.getElementById("sub").textContent=
-   "Total balance $"+d.total_balance.toFixed(4)+" • follow + like";
+   d.accounts.length+" akun • follow + like • auto WD > $0.10";
+  const cnt=f=>d.accounts.filter(f).length;
+  document.getElementById("st_aktif").textContent=
+   cnt(a=>a.enabled&&!["STOP","ERROR","SESI MATI"].includes(a.status));
+  document.getElementById("st_jeda").textContent=
+   cnt(a=>["jeda","cooldown","nunggu","penuh"].includes(a.status));
+  document.getElementById("st_stop").textContent=
+   cnt(a=>["STOP","ERROR","SESI MATI"].includes(a.status)||!a.enabled);
+  document.getElementById("st_macet").textContent=
+   cnt(a=>a.status==="macet");
+  document.getElementById("st_wd").textContent=
+   cnt(a=>a.balance!=null&&a.balance>0.10);
   if(!settingsLoaded){settingsLoaded=true;
    for(const k of["paralel","max_jam","max_hari","jeda_menit",
     "proxy_host","proxy_port","proxy_user"])
@@ -322,47 +613,67 @@ async function refresh(){
     !!d.settings.proxy_on;
    if(d.settings.proxy_pass_set)
     document.getElementById("s_proxy_pass").placeholder=
-     "•••••• tersimpan (kosongkan = tidak diganti)";}
-  const box=document.getElementById("cards");
-  if(!d.accounts.length){box.innerHTML=
-   '<div class="empty">Belum ada akun. Isi form Tambah Akun di bawah.</div>';
-  }else
-  box.innerHTML=d.accounts.map(a=>{
-   const pct=a.max_hari?Math.min(100,a.tugas/a.max_hari*100):0;
-   const bal=a.balance==null?"$-":"$"+a.balance.toFixed(4);
-   const jeda=a.jeda_sisa>0?" • ◷ "+a.jeda_sisa+"s":"";
-   const active=["follow","like","kerja","login"].includes(a.status);
-   return `<div class="card${active?" active":""}${a.enabled?"":" off"}">
-    <div class="row"><div class="avatar"
-     style="background:${color(a.nama)}">${esc(a.nama[0].toUpperCase())}
-     </div><div class="name">${esc(a.nama)}</div>
-     <span class="st ${esc(a.status)}">${esc(a.status)}</span></div>
-    <div class="bar"><i style="width:${pct}%"></i></div>
-    <div class="prog">${a.tugas}/${a.max_hari}</div>
-    <div class="meta">Q${a.q} • A${a.a>=0?a.a:"-"} • R${a.r>=0?a.r:"-"}
-     ${jeda} • ${bal}</div>
-    <div class="target">${esc(a.status)} → ${esc(a.target)}</div>
-    ${a.info?`<div class="info" title="${esc(a.info)}">${esc(a.info)}</div>`:""}
-    <div class="cardbtns">
-     ${!a.enabled
-      ?`<button class="on" onclick="akunControl('${esc(a.nama)}','jalan')">▶ JALANKAN AKUN</button>`
-      :["STOP","ERROR","SELESAI"].includes(a.status)
-       ?`<button class="on" onclick="akunControl('${esc(a.nama)}','jalan')">▶ COBA LAGI</button>`
-       :`<button class="offbtn" onclick="akunControl('${esc(a.nama)}','stop')">■ STOP AKUN</button>`}
-     <button onclick="akunControl('${esc(a.nama)}','ganti-ip')">
-      GANTI IP</button>
-     <button onclick="pasangCookie('${esc(a.nama)}')">
-      Pasang/Ganti Cookie</button>
-     <button class="del" onclick="hapusAkun('${esc(a.nama)}')">
-      Hapus Akun</button>
-    </div>
-   </div>`}).join("");
+     "•••••• tersimpan (kosongkan = tidak diganti)";
+   document.getElementById("s_wd_auto").checked=
+    !!d.settings.wd_auto;
+   if(d.settings.wd_wallet_set)
+    document.getElementById("s_wd_wallet").placeholder=
+     "override aktif "+d.settings.wd_wallet_masked+
+     " tersimpan (kosongkan = tidak diganti)";}
+  renderAccounts(d);
+  renderWdLog(d.wd_log);
   const ev=document.getElementById("events");
   ev.innerHTML=d.events&&d.events.length?d.events.map(e=>{
    const t=new Date(e.time*1000).toLocaleTimeString("id-ID");
-   return `<div class="ev"><b>${t}</b> ${esc(e.text)}</div>`}).join("")
-   :'<div class="ev">Belum ada kejadian.</div>';
+   return `<div class="ev"><span class="dot"></span><b>${t}</b><span>${esc(e.text)}</span></div>`}).join("")
+   :'<div class="ev">Belum ada riwayat.</div>';
  }catch(e){}
+}
+let wdLogData=null,wdFilterStatus="semua";
+const WD_LABEL={submitted:"TERKIRIM",repeated:"SUDAH DIAJUKAN",
+error:"ERROR",skipped:"DILEWATI"};
+function wdFilter(st,btn){wdFilterStatus=st;
+ document.querySelectorAll("#wd_filter button").forEach(b=>
+  b.classList.toggle("on",b===btn));
+ renderWdLog(wdLogData);}
+function renderWdLog(wl){
+ if(wl)wdLogData=wl;
+ const box=document.getElementById("wdlog");
+ if(!wdLogData){return}
+ const t=wdLogData.totals||{};
+ document.getElementById("wd_today").textContent=
+  "$"+(t.today||0).toFixed(2)+" ("+(t.today_count||0)+"x)";
+ document.getElementById("wd_all").textContent=
+  "$"+(t.all||0).toFixed(2)+" ("+(t.all_count||0)+"x)";
+ const rows=(wdLogData.records||[]).filter(r=>
+  wdFilterStatus==="semua"||r.status===wdFilterStatus);
+ box.innerHTML=rows.length?rows.map(r=>{
+  const w=new Date(r.time*1000);
+  const jam=w.toLocaleDateString("id-ID",{day:"numeric",month:"short"})
+   +" "+w.toLocaleTimeString("id-ID",{hour:"2-digit",minute:"2-digit"});
+  const amt=r.amount>0?'<span class="wdamt">$'+r.amount.toFixed(2)
+   +"</span> ":"";
+  const id=r.withdrawal_id?" • ID "+esc(r.withdrawal_id):"";
+  const wal=r.wallet_masked?" • "+esc(r.wallet_masked):"";
+  const code=r.code&&r.status==="error"?" • "+esc(r.code):"";
+  return `<div class="wdrow"><b>${jam}</b>
+   <span class="wdst ${esc(r.status)}">${WD_LABEL[r.status]||esc(r.status)}</span>
+   <span>${amt}<b style="color:#F2F6FA">${esc(r.account)}</b>${id}${wal}${code}
+   <br>${esc(r.message)}</span></div>`}).join("")
+  :'<div class="ev">Tidak ada catatan dengan filter ini.</div>';
+}
+async function exportWdLog(){
+ const r=await fetch("/api/wd-log/export",{method:"POST",
+  headers:{"Content-Type":"application/json"},
+  body:JSON.stringify({csrf:CSRF})});
+ if(!r.ok){document.getElementById("msg").textContent=
+  "Export log WD gagal ("+r.status+")";return}
+ const blob=await r.blob();
+ const a=document.createElement("a");
+ a.href=URL.createObjectURL(blob);a.download="panel-tugas-wd-log.json";
+ a.click();URL.revokeObjectURL(a.href);
+ document.getElementById("msg").textContent=
+  "Log WD terdownload (wallet cuma ujung tersamar).";
 }
 async function post(path,body){
  const r=await fetch(path,{method:"POST",
@@ -386,6 +697,9 @@ function saveSettings(){
  body.proxy_user=document.getElementById("s_proxy_user").value.trim();
  body.proxy_pass=document.getElementById("s_proxy_pass").value;
  document.getElementById("s_proxy_pass").value="";
+ body.wd_auto=document.getElementById("s_wd_auto").checked;
+ body.wd_wallet=document.getElementById("s_wd_wallet").value.trim();
+ document.getElementById("s_wd_wallet").value="";
  post("/api/settings",body);
 }
 async function tesProxy(){
@@ -406,10 +720,36 @@ async function tambahAkun(){
  await post("/api/tambah",body);
  btn.disabled=false;btn.textContent="LOGIN + TAMBAH AKUN";
 }
+async function tambahSessionid(){
+ const btn=document.getElementById("sid_btn");
+ btn.disabled=true;btn.textContent="LOGIN SESSIONID... tunggu";
+ const body={username:document.getElementById("sid_user").value.trim(),
+  sessionid:document.getElementById("sid_input").value.trim(),
+  cookie:document.getElementById("sid_cookie").value.trim()};
+ document.getElementById("sid_input").value="";
+ document.getElementById("sid_cookie").value="";
+ await post("/api/sessionid",body);
+ btn.disabled=false;btn.textContent="LOGIN SESSIONID";
+}
 function sesiFileDipilih(inp){
  const f=inp.files[0];if(!f)return;
  document.getElementById("i_user").value=
   f.name.replace(/[.]json$/i,"");
+}
+function perbaikiSesi(nama){
+ showTab("setting");
+ document.getElementById("sid_user").value=nama;
+ document.getElementById("sid_cookie").value="";
+ document.getElementById("i_user").value=nama;
+ document.getElementById("i_cookie").value="";
+ document.getElementById("msg").textContent=
+  "Perbaiki sesi "+nama+": tempel sessionid baru dari Ig Hub, "+
+  "cookie kosongkan saja biar cookie pr.social lama tetap dipakai, "+
+  "lalu tekan LOGIN SESSIONID. (Atau import file session JSON di "+
+  "kotak bawahnya.) Akun otomatis coba lagi.";
+ document.getElementById("sessionid_box")
+  .scrollIntoView({behavior:"smooth",block:"start"});
+ setTimeout(()=>document.getElementById("sid_input").focus(),400);
 }
 async function importSesi(){
  const btn=document.getElementById("i_btn");
@@ -446,7 +786,7 @@ async function exportAkun(){
   "Export gagal ("+r.status+")";return}
  const blob=await r.blob();
  const a=document.createElement("a");
- a.href=URL.createObjectURL(blob);a.download="panel-tugas-fresh-backup.json";
+ a.href=URL.createObjectURL(blob);a.download="panel-tugas-backup.json";
  a.click();URL.revokeObjectURL(a.href);
  document.getElementById("msg").textContent=
   "Export terdownload. File itu akses login semua akun, simpan aman.";
@@ -457,6 +797,12 @@ async function importAkun(){
   "Pilih file backup dulu.";return}
  post("/api/import",{text:await f.text()});
 }
+function tickClock(){const n=new Date();
+ document.getElementById("clock").textContent=
+  n.toLocaleDateString("id-ID",{weekday:"long",day:"numeric",
+   month:"long",year:"numeric"})+" • "+
+  n.toLocaleTimeString("id-ID");}
+tickClock();setInterval(tickClock,1000);
 refresh();setInterval(refresh,1000);
 </script></body></html>"""
 
@@ -615,9 +961,48 @@ def make_handler(engine, password):
                         and body["proxy_pass"].strip():
                     store.settings["proxy_pass"] = \
                         body["proxy_pass"].strip()
+                # Auto WD: wallet comes from the pr.social API per
+                # account; wd_wallet is an optional override.
+                # Empty field = keep override, "HAPUS" = clear it.
+                wd_baru = False
+                wd_msg = ""
+                if isinstance(body.get("wd_auto"), bool):
+                    store.settings["wd_auto"] = body["wd_auto"]
+                if isinstance(body.get("wd_wallet"), str) \
+                        and body["wd_wallet"].strip():
+                    if body["wd_wallet"].strip().upper() == "HAPUS":
+                        store.settings["wd_wallet"] = ""
+                        wd_baru = True
+                    else:
+                        wallet = eng.clean_wallet(body["wd_wallet"])
+                        if eng.wallet_valid(wallet):
+                            store.settings["wd_wallet"] = wallet
+                            wd_baru = True
+                        else:
+                            wd_msg = (" PERHATIAN: wallet override "
+                                      "tidak valid (harus 0x + 40 "
+                                      "karakter hex), tidak "
+                                      "disimpan.")
                 store.save()
                 msg = ("Setting disimpan. Berlaku mulai akun "
                        "dijalankan berikutnya.")
+                if store.settings.get("wd_auto"):
+                    if eng.clean_wallet(
+                            store.settings.get("wd_wallet")):
+                        msg += (" Auto WD NYALA ke wallet override ("
+                                + eng.mask_wallet(
+                                    store.settings["wd_wallet"])
+                                + "): balance lewat $0.10 langsung "
+                                  "withdraw.")
+                    else:
+                        msg += (" Auto WD NYALA: balance lewat "
+                                "$0.10 langsung withdraw ke wallet "
+                                "pr.social tiap akun.")
+                    if wd_baru:
+                        engine.auto_wd_semua()
+                else:
+                    msg += " Auto WD MATI."
+                msg += wd_msg
                 if store.settings.get("proxy_on") and not \
                         eng.proxy_url(store.settings):
                     msg += (" PERHATIAN: proxy NYALA tapi belum "
@@ -631,6 +1016,9 @@ def make_handler(engine, password):
                 self._json(200, {"message": tes_proxy(engine)})
             elif path == "/api/tambah":
                 self._json(200, {"message": tambah_akun(engine, body)})
+            elif path == "/api/sessionid":
+                self._json(200,
+                           {"message": tambah_sessionid(engine, body)})
             elif path == "/api/import-sesi":
                 self._json(200, {"message": import_sesi(engine, body)})
             elif path == "/api/cookie":
@@ -658,7 +1046,13 @@ def make_handler(engine, password):
                 record_event("Export semua akun dari dashboard.")
                 self._send(200, data, "application/json", {
                     "Content-Disposition":
-                        'attachment; filename="panel-tugas-fresh-backup.json"'})
+                        'attachment; filename="panel-tugas-backup.json"'})
+            elif path == "/api/wd-log/export":
+                data = engine.store.wd_log_export_json().encode()
+                record_event("Export log withdraw dari dashboard.")
+                self._send(200, data, "application/json", {
+                    "Content-Disposition":
+                        'attachment; filename="panel-tugas-wd-log.json"'})
             elif path == "/api/import":
                 try:
                     baru, ganti = engine.store.import_json(
@@ -749,6 +1143,83 @@ def tambah_akun(engine, body):
     return msg
 
 
+def tambah_sessionid(engine, body):
+    """Tambah/perbaiki akun via sessionid (Ig Hub/browser), tanpa
+    password. Sessionid dipakai sesaat buat verifikasi, tidak
+    pernah dicatat/ditampilkan; error sudah di-scrub di ig.py.
+    Akun lama: cookie pr.social kosong = cookie lama dipertahankan.
+    Akun baru tanpa cookie = BELUM COOKIE. Gagal = tidak ada akun
+    kosong tertinggal, sesi lama tidak ditimpa."""
+    username = (body.get("username") or "").strip().lstrip("@")
+    raw = (body.get("sessionid") or "").strip()
+    cookie = (body.get("cookie") or "").strip()
+    if not username:
+        return "Isi username IG dulu."
+    if not raw:
+        return ("Tempel sessionid / cookie string lengkap dulu "
+                "(dari Ig Hub yang sudah login).")
+    store = engine.store
+    a = store.find(username)
+    akun_lama = a is not None
+    was_sesi_mati = bool(a and (a.get("sesi_mati")
+                         or (a.get("_rt") or {}).get("status")
+                         == "SESI MATI"))
+    was_enabled = bool(a and a.get("enabled", True) is not False)
+    if a is None:
+        # Belum dimasukkan ke store: kalau gagal, tidak ada akun
+        # kosong tertinggal.
+        a = eng.normalize_account({"nama": username})
+        a["_rt"] = {"status": "antri", "target": "-", "info": "",
+                    "jeda_sampai": 0, "macet_count": 0}
+    out = ig.login_sessionid_account(
+        username, raw, a,
+        proxy=eng.proxy_url(store.settings, username,
+                            a.get("proxy_salt", 0)))
+    raw = ""
+    if not out.get("ok"):
+        msg = ("Login sessionid GAGAL: "
+               + str(out.get("error"))[:400])
+        record_event(f"[{username}] {msg}")
+        return msg
+    if not akun_lama:
+        store.accounts.append(a)
+    a["settings"] = out.get("settings") or a["settings"]
+    a["sessionid"] = out.get("sessionid") or a["sessionid"]
+    a["ds_user_id"] = out.get("ds_user_id") or a["ds_user_id"]
+    a["csrftoken"] = out.get("csrftoken") or a.get("csrftoken", "")
+    a["auth_token"] = out.get("auth_token") or a.get("auth_token", "")
+    a["mid"] = out.get("mid") or a.get("mid", "")
+    a["sesi_mati"] = False
+    a["checkpoint_info"] = ""
+    a["checkpoint_recheck_at"] = 0
+    rt = a.setdefault("_rt", {"status": "antri", "target": "-",
+                              "info": "", "jeda_sampai": 0,
+                              "macet_count": 0})
+    if rt.get("status") in ("SESI MATI", "STOP", "ERROR", "macet"):
+        rt.update(status="antri", info="", macet_count=0,
+                  jeda_sampai=0)
+    store.save()
+    # Cookie kosong = cookie pr.social lama dipertahankan apa
+    # adanya; hanya cookie terisi yang dipasang.
+    if cookie:
+        hasil = engine.pasang_cookie(a, cookie)
+        msg = (f"OK sesi @{a['nama']} terverifikasi hidup. "
+               f"{hasil}")
+    elif eng.account_state(a) == "LENGKAP":
+        msg = (f"OK sesi @{a['nama']} terverifikasi hidup, cookie "
+               "pr.social lama tetap dipakai, status LENGKAP.")
+    else:
+        msg = (f"OK sesi @{a['nama']} terverifikasi hidup, status "
+               "BELUM COOKIE. Pasangkan cookie pr.social di kartu "
+               "akunnya.")
+    if eng.account_state(a) == "LENGKAP" and \
+            (was_sesi_mati or was_enabled or akun_lama):
+        hasil_jalan = engine.start_account(a["nama"])
+        msg += f" Otomatis coba lagi: {hasil_jalan}"
+    record_event(msg)
+    return msg
+
+
 def import_sesi(engine, body):
     """Import one instagrapi session JSON, no password login.
 
@@ -777,6 +1248,11 @@ def import_sesi(engine, body):
     teks = ""
     store = engine.store
     a = store.find(username)
+    akun_lama = a is not None
+    was_sesi_mati = bool(a and (a.get("sesi_mati")
+                         or (a.get("_rt") or {}).get("status")
+                         == "SESI MATI"))
+    was_enabled = bool(a and a.get("enabled", True) is not False)
     if a is None:
         a = eng.normalize_account({"nama": username})
         a["_rt"] = {"status": "antri", "target": "-", "info": "",
@@ -799,18 +1275,30 @@ def import_sesi(engine, body):
         dev.update(sesi["device"])
         a["device"] = dev
     a["sesi_mati"] = False
+    rt = a.setdefault("_rt", {"status": "antri", "target": "-",
+                              "info": "", "jeda_sampai": 0,
+                              "macet_count": 0})
+    if rt.get("status") in ("SESI MATI", "STOP", "ERROR", "macet"):
+        rt.update(status="antri", info="", macet_count=0,
+                  jeda_sampai=0)
     store.save()
+    # Cookie kosong = cookie pr.social lama dipertahankan apa
+    # adanya (tidak ditimpa); hanya cookie terisi yang dipasang.
     if cookie:
         hasil = engine.pasang_cookie(a, cookie)
         msg = f"Sesi {a['nama']} tersimpan. {hasil}"
-        if hasil.startswith("OK"):
-            msg += " Status LENGKAP, tekan JALANKAN."
     elif eng.account_state(a) == "LENGKAP":
-        msg = (f"Sesi {a['nama']} tersimpan, sudah LENGKAP. "
-               "Tekan JALANKAN.")
+        msg = (f"Sesi {a['nama']} tersimpan, cookie pr.social lama "
+               "tetap dipakai, status LENGKAP.")
     else:
         msg = (f"Sesi {a['nama']} tersimpan, BELUM COOKIE. Tekan "
                "tombol Pasang/Ganti Cookie di kartunya.")
+    # Perbaikan sesi (akun lama / sesi mati / akun menyala):
+    # langsung coba lagi tanpa nunggu tombol COBA LAGI.
+    if eng.account_state(a) == "LENGKAP" and \
+            (was_sesi_mati or was_enabled or akun_lama):
+        hasil_jalan = engine.start_account(a["nama"])
+        msg += f" Otomatis coba lagi: {hasil_jalan}"
     record_event(msg)
     return msg
 
